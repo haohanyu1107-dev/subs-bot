@@ -23,6 +23,11 @@ CREATE TABLE IF NOT EXISTS subscriptions (
     traffic_total REAL,
     nodes_json TEXT NOT NULL DEFAULT '[]',
     last_error TEXT,
+    name_locked INTEGER NOT NULL DEFAULT 0,
+    hints_json TEXT,
+    manual_total REAL,
+    manual_used REAL,
+    manual_expire INTEGER,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
@@ -83,7 +88,54 @@ CREATE TABLE IF NOT EXISTS share_claims (
     claimed_at INTEGER NOT NULL,
     UNIQUE(share_code, user_id)
 );
+CREATE TABLE IF NOT EXISTS subscription_rules (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    sub_id INTEGER NOT NULL,
+    position INTEGER NOT NULL DEFAULT 0,
+    action TEXT NOT NULL,
+    value TEXT NOT NULL DEFAULT '',
+    replacement TEXT NOT NULL DEFAULT '',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_subscription_rules_scope
+ON subscription_rules(user_id, sub_id, position, id);
+CREATE TABLE IF NOT EXISTS subscription_refresh (
+    sub_id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 0,
+    interval_minutes INTEGER NOT NULL DEFAULT 60,
+    notify_changes INTEGER NOT NULL DEFAULT 1,
+    last_checked_at INTEGER,
+    last_snapshot TEXT,
+    last_error TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_subscription_refresh_due
+ON subscription_refresh(enabled, last_checked_at);
+CREATE TABLE IF NOT EXISTS feature_settings (
+    user_id INTEGER NOT NULL,
+    key TEXT NOT NULL,
+    value TEXT NOT NULL,
+    PRIMARY KEY(user_id, key)
+);
+CREATE TABLE IF NOT EXISTS auth_users (
+    user_id INTEGER PRIMARY KEY,
+    status TEXT NOT NULL,
+    name TEXT,
+    username TEXT,
+    requested_at INTEGER,
+    decided_at INTEGER,
+    decided_by INTEGER
+);
 """
+
+
+# columns needed for list rendering; excludes the potentially huge nodes_json
+_SUB_COLS_NO_NODES = (
+    "id,user_id,name,url,token,expire_at,traffic_used,traffic_total,last_error,"
+    "name_locked,hints_json,manual_total,manual_used,manual_expire,created_at,updated_at"
+)
 
 
 class Store:
@@ -101,18 +153,60 @@ class Store:
                 await db.execute("ALTER TABLE shares ADD COLUMN inline_message_id TEXT")
             except Exception:
                 pass
+            # 安全迁移：订阅表新增 name_locked / hints_json（老库自动补列）
+            for stmt in (
+                "ALTER TABLE subscriptions ADD COLUMN name_locked INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE subscriptions ADD COLUMN hints_json TEXT",
+                "ALTER TABLE subscriptions ADD COLUMN manual_total REAL",
+                "ALTER TABLE subscriptions ADD COLUMN manual_used REAL",
+                "ALTER TABLE subscriptions ADD COLUMN manual_expire INTEGER",
+            ):
+                try:
+                    await db.execute(stmt)
+                except Exception:
+                    pass
             await db.commit()
             yield db
         finally:
             await db.close()
 
-    async def list_subs(self, user_id: int) -> list[dict[str, Any]]:
+    async def list_subs(self, user_id: int, with_nodes: bool = True) -> list[dict[str, Any]]:
+        """List subscriptions.
+
+        ``with_nodes=False`` skips the ``nodes_json`` column.  A single
+        subscription can carry tens of megabytes of node data, so callers that
+        only need names / counters must opt out to stay fast.
+        """
+        cols = "*" if with_nodes else _SUB_COLS_NO_NODES
+        # 单节点合集置顶，其余按加入顺序
         async with self.connection() as db:
             cur = await db.execute(
-                "SELECT * FROM subscriptions WHERE user_id=? ORDER BY id ASC", (user_id,)
+                f"SELECT {cols} FROM subscriptions WHERE user_id=? "
+                "ORDER BY (url LIKE 'collect://%') DESC, id ASC",
+                (user_id,),
             )
             rows = await cur.fetchall()
-            return [dict(r) for r in rows]
+            out = []
+            for r in rows:
+                item = dict(r)
+                # keep the shape stable for callers that read nodes_json
+                item.setdefault("nodes_json", "[]" if not with_nodes else item.get("nodes_json"))
+                out.append(item)
+            return out
+
+    async def count_subs(self, user_id: int) -> int:
+        async with self.connection() as db:
+            cur = await db.execute(
+                "SELECT COUNT(*) FROM subscriptions WHERE user_id=?", (user_id,)
+            )
+            row = await cur.fetchone()
+            return int(row[0]) if row else 0
+
+    async def list_sub_user_ids(self) -> list[int]:
+        """Return distinct subscription owners for background aggregate warmup."""
+        async with self.connection() as db:
+            cur = await db.execute("SELECT DISTINCT user_id FROM subscriptions ORDER BY user_id")
+            return [int(r[0]) for r in await cur.fetchall()]
 
     async def get_sub(self, user_id: int, sub_id: int) -> dict[str, Any] | None:
         async with self.connection() as db:
@@ -150,6 +244,8 @@ class Store:
         allowed = {
             "name", "url", "token", "expire_at", "traffic_used",
             "traffic_total", "nodes_json", "last_error", "created_at",
+            "name_locked", "hints_json",
+            "manual_total", "manual_used", "manual_expire",
         }
         unknown = set(fields) - allowed
         if unknown:
@@ -164,10 +260,18 @@ class Store:
             await db.commit()
         return await self.get_sub(user_id, sub_id)
 
-    async def delete_sub(self, user_id: int, sub_id: int) -> bool:
+    async def delete_sub(
+        self, user_id: int, sub_id: int, purge_links: bool = True
+    ) -> dict[str, Any] | None:
+        """Move a subscription to the recycle bin.
+
+        Also deletes any short link that pointed at this subscription's token:
+        leaving them behind produced永久 404 死链（实测发现 2 条历史死链）。
+        Returns a summary dict, or None when the subscription does not exist.
+        """
         sub = await self.get_sub(user_id, sub_id)
         if not sub:
-            return False
+            return None
         now = int(time.time())
         async with self.connection() as db:
             await db.execute(
@@ -191,8 +295,21 @@ class Store:
             cur = await db.execute(
                 "DELETE FROM subscriptions WHERE user_id=? AND id=?", (user_id, sub_id)
             )
+            if not cur.rowcount:
+                await db.rollback()
+                return None
+            purged = 0
+            if purge_links and sub.get("token"):
+                # 用 LIKE 匹配指向该订阅 token 的短链。
+                # 注意：SQLite 的 '%/sub/' || ? 拼接在 LIKE 中行为不符预期
+                # （实测返回 0），必须用参数绑定整段模式串。
+                pcur = await db.execute(
+                    "DELETE FROM short_links WHERE user_id=? AND target_url LIKE ?",
+                    (user_id, f"%/sub/{sub['token']}%"),
+                )
+                purged = pcur.rowcount or 0
             await db.commit()
-            return cur.rowcount > 0
+        return {"name": sub["name"], "purged_links": purged}
 
     async def list_deleted(self, user_id: int, days: int = 30) -> list[dict[str, Any]]:
         cutoff = int(time.time()) - days * 86400
@@ -243,7 +360,13 @@ class Store:
         return len(await self.list_subs(user_id))
 
     async def add_imported_sub(
-        self, user_id: int, name: str, nodes: list[dict[str, Any]]
+        self,
+        user_id: int,
+        name: str,
+        nodes: list[dict[str, Any]],
+        expire_at: int | None = None,
+        traffic_used: float | None = None,
+        traffic_total: float | None = None,
     ) -> dict[str, Any]:
         now = int(time.time())
         token = secrets.token_urlsafe(12)
@@ -252,9 +375,10 @@ class Store:
             cur = await db.execute(
                 """INSERT INTO subscriptions
                 (user_id,name,url,token,expire_at,traffic_used,traffic_total,nodes_json,created_at,updated_at)
-                VALUES (?,?,?,?,NULL,NULL,NULL,?,?,?)""",
+                VALUES (?,?,?,?,?,?,?,?,?,?)""",
                 (
                     user_id, name[:64] or "导入配置", local_url, token,
+                    expire_at, traffic_used, traffic_total,
                     json.dumps(nodes, ensure_ascii=False), now, now,
                 ),
             )
@@ -306,13 +430,37 @@ class Store:
             )
             return [dict(r) for r in await cur.fetchall()]
 
-    async def add_temp(self, user_id: int, url: str, name: str) -> None:
+    async def add_temp(self, user_id: int, url: str, name: str) -> bool:
+        """Add a temp node. Returns False when the same URL is already stored."""
+        url = (url or "").strip()
+        if not url:
+            return False
         async with self.connection() as db:
+            cur = await db.execute(
+                "SELECT 1 FROM temp_nodes WHERE user_id=? AND url=?", (user_id, url)
+            )
+            if await cur.fetchone():
+                return False
             await db.execute(
                 "INSERT INTO temp_nodes(user_id,url,name,created_at) VALUES(?,?,?,?)",
                 (user_id, url, name, int(time.time())),
             )
             await db.commit()
+            return True
+
+    async def delete_short(self, code: str) -> bool:
+        async with self.connection() as db:
+            cur = await db.execute("DELETE FROM short_links WHERE code=?", (code,))
+            await db.commit()
+            return cur.rowcount > 0
+
+    async def update_short_target(self, code: str, target_url: str) -> bool:
+        async with self.connection() as db:
+            cur = await db.execute(
+                "UPDATE short_links SET target_url=? WHERE code=?", (target_url, code)
+            )
+            await db.commit()
+            return cur.rowcount > 0
 
     async def clear_temp(self, user_id: int) -> int:
         async with self.connection() as db:
@@ -329,6 +477,242 @@ class Store:
             )
             await db.commit()
         return code
+
+    async def list_subscription_rules(
+        self, user_id: int, sub_id: int
+    ) -> list[dict[str, Any]]:
+        async with self.connection() as db:
+            cur = await db.execute(
+                "SELECT * FROM subscription_rules "
+                "WHERE user_id=? AND sub_id=? ORDER BY position ASC, id ASC",
+                (user_id, sub_id),
+            )
+            return [dict(row) for row in await cur.fetchall()]
+
+    async def add_subscription_rule(
+        self,
+        user_id: int,
+        sub_id: int,
+        action: str,
+        value: str = "",
+        replacement: str = "",
+    ) -> dict[str, Any]:
+        now = int(time.time())
+        async with self.connection() as db:
+            cur = await db.execute(
+                "SELECT COALESCE(MAX(position), -1) + 1 FROM subscription_rules "
+                "WHERE user_id=? AND sub_id=?",
+                (user_id, sub_id),
+            )
+            row = await cur.fetchone()
+            position = int(row[0]) if row else 0
+            cur = await db.execute(
+                """INSERT INTO subscription_rules
+                (user_id,sub_id,position,action,value,replacement,enabled,created_at)
+                VALUES(?,?,?,?,?,?,1,?)""",
+                (user_id, sub_id, position, action, value, replacement, now),
+            )
+            await db.commit()
+            rule_id = int(cur.lastrowid)
+        return {
+            "id": rule_id,
+            "user_id": user_id,
+            "sub_id": sub_id,
+            "position": position,
+            "action": action,
+            "value": value,
+            "replacement": replacement,
+            "enabled": 1,
+        }
+
+    async def delete_subscription_rule(
+        self, user_id: int, sub_id: int, rule_id: int
+    ) -> bool:
+        async with self.connection() as db:
+            cur = await db.execute(
+                "DELETE FROM subscription_rules "
+                "WHERE user_id=? AND sub_id=? AND id=?",
+                (user_id, sub_id, rule_id),
+            )
+            await db.commit()
+            return cur.rowcount > 0
+
+    async def clear_subscription_rules(self, user_id: int, sub_id: int) -> int:
+        async with self.connection() as db:
+            cur = await db.execute(
+                "DELETE FROM subscription_rules WHERE user_id=? AND sub_id=?",
+                (user_id, sub_id),
+            )
+            await db.commit()
+            return cur.rowcount or 0
+
+    async def set_subscription_refresh(
+        self,
+        user_id: int,
+        sub_id: int,
+        enabled: bool,
+        interval_minutes: int = 60,
+        notify_changes: bool = True,
+    ) -> None:
+        interval_minutes = max(15, min(int(interval_minutes), 7 * 24 * 60))
+        async with self.connection() as db:
+            await db.execute(
+                """INSERT INTO subscription_refresh
+                (sub_id,user_id,enabled,interval_minutes,notify_changes)
+                VALUES(?,?,?,?,?)
+                ON CONFLICT(sub_id) DO UPDATE SET
+                    enabled=excluded.enabled,
+                    interval_minutes=excluded.interval_minutes,
+                    notify_changes=excluded.notify_changes""",
+                (
+                    sub_id,
+                    user_id,
+                    1 if enabled else 0,
+                    interval_minutes,
+                    1 if notify_changes else 0,
+                ),
+            )
+            await db.commit()
+
+    async def get_subscription_refresh(
+        self, user_id: int, sub_id: int
+    ) -> dict[str, Any] | None:
+        async with self.connection() as db:
+            cur = await db.execute(
+                "SELECT * FROM subscription_refresh WHERE user_id=? AND sub_id=?",
+                (user_id, sub_id),
+            )
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+    async def list_due_subscriptions(
+        self, now: int | None = None, limit: int = 30
+    ) -> list[dict[str, Any]]:
+        now = int(now or time.time())
+        async with self.connection() as db:
+            cur = await db.execute(
+                """SELECT r.*, s.name AS name, s.url AS url, s.token AS token
+                FROM subscription_refresh r
+                JOIN subscriptions s ON s.id=r.sub_id
+                WHERE r.enabled=1
+                  AND (r.last_checked_at IS NULL
+                       OR r.last_checked_at + r.interval_minutes * 60 <= ?)
+                ORDER BY COALESCE(r.last_checked_at, 0) ASC
+                LIMIT ?""",
+                (now, max(1, min(limit, 200))),
+            )
+            return [dict(row) for row in await cur.fetchall()]
+
+    async def mark_subscription_checked(
+        self,
+        sub_id: int,
+        checked_at: int,
+        snapshot: str | None,
+        error: str | None,
+    ) -> None:
+        async with self.connection() as db:
+            await db.execute(
+                """UPDATE subscription_refresh
+                SET last_checked_at=?, last_snapshot=?, last_error=?
+                WHERE sub_id=?""",
+                (checked_at, snapshot, error, sub_id),
+            )
+            await db.commit()
+
+    async def set_feature_setting(self, user_id: int, key: str, value: str) -> None:
+        async with self.connection() as db:
+            await db.execute(
+                """INSERT INTO feature_settings(user_id,key,value)
+                VALUES(?,?,?)
+                ON CONFLICT(user_id,key) DO UPDATE SET value=excluded.value""",
+                (user_id, key, value),
+            )
+            await db.commit()
+
+    async def get_feature_setting(
+        self, user_id: int, key: str, default: str = ""
+    ) -> str:
+        async with self.connection() as db:
+            cur = await db.execute(
+                "SELECT value FROM feature_settings WHERE user_id=? AND key=?",
+                (user_id, key),
+            )
+            row = await cur.fetchone()
+            return str(row[0]) if row else default
+
+    # ── 授权认证（申请 → 管理员审批 → 白名单）───────────────────────────────
+    async def auth_get(self, user_id: int) -> dict[str, Any] | None:
+        async with self.connection() as db:
+            cur = await db.execute("SELECT * FROM auth_users WHERE user_id=?", (int(user_id),))
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+    async def auth_is_approved(self, user_id: int) -> bool:
+        row = await self.auth_get(user_id)
+        return bool(row and row.get("status") == "approved")
+
+    async def auth_request(self, user_id: int, name: str, username: str) -> bool:
+        """登记一条申请；已在队列中则不重复插入（返回 False）。"""
+        async with self.connection() as db:
+            cur = await db.execute(
+                "SELECT status FROM auth_users WHERE user_id=?", (int(user_id),)
+            )
+            row = await cur.fetchone()
+            if row and row["status"] == "pending":
+                return False
+            await db.execute(
+                """INSERT INTO auth_users(user_id,status,name,username,requested_at)
+                VALUES(?,?,?,?,?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    status='pending', name=excluded.name, username=excluded.username,
+                    requested_at=excluded.requested_at, decided_at=NULL, decided_by=NULL""",
+                (int(user_id), "pending", name, username, int(time.time())),
+            )
+            await db.commit()
+            return True
+
+    async def auth_decide(self, user_id: int, approved: bool, by: int) -> dict[str, Any] | None:
+        """批准或拒绝一条申请，返回被处理的记录（不存在则 None）。"""
+        async with self.connection() as db:
+            cur = await db.execute("SELECT * FROM auth_users WHERE user_id=?", (int(user_id),))
+            row = await cur.fetchone()
+            if not row:
+                return None
+            rec = dict(row)
+            await db.execute(
+                "UPDATE auth_users SET status=?, decided_at=?, decided_by=? WHERE user_id=?",
+                ("approved" if approved else "rejected", int(time.time()), int(by), int(user_id)),
+            )
+            await db.commit()
+            return rec
+
+    async def auth_revoke(self, user_id: int) -> bool:
+        async with self.connection() as db:
+            cur = await db.execute(
+                "SELECT status FROM auth_users WHERE user_id=?", (int(user_id),)
+            )
+            row = await cur.fetchone()
+            if not row or row["status"] != "approved":
+                return False
+            await db.execute(
+                "UPDATE auth_users SET status='revoked', decided_at=? WHERE user_id=?",
+                (int(time.time()), int(user_id)),
+            )
+            await db.commit()
+            return True
+
+    async def auth_list(self, status: str) -> list[dict[str, Any]]:
+        async with self.connection() as db:
+            cur = await db.execute(
+                "SELECT * FROM auth_users WHERE status=? ORDER BY COALESCE(requested_at, decided_at) DESC",
+                (status,),
+            )
+            return [dict(r) for r in await cur.fetchall()]
+
+    async def auth_approved_ids(self) -> set[int]:
+        async with self.connection() as db:
+            cur = await db.execute("SELECT user_id FROM auth_users WHERE status='approved'")
+            return {int(r[0]) for r in await cur.fetchall()}
 
     async def get_short(self, code: str) -> dict[str, Any] | None:
         async with self.connection() as db:

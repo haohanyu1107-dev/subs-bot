@@ -1,45 +1,56 @@
 #!/usr/bin/env bash
+# ============================================================================
+#  subs-bot 一键部署脚本（VPS 版）
+#  用途：在 VPS 上部署 TG 订阅管理机器人（方案A）
+#  用法：
+#     方式1: 本机跑完 ./deploy.sh，再在 VPS 上手动执行生成的命令
+#     方式2: 直接在 VPS 上跑：bash <(curl -fsSL https://raw.githubusercontent.com/.../deploy.sh)
+#  前提：Python 3.11+、systemd、能访问 Telegram
+# ============================================================================
 set -euo pipefail
 
-# subs-bot one-command deploy
-# Usage:  ./deploy.sh
-# Prereq: Python 3.11+, systemd, git
-
 INSTALL_DIR="${INSTALL_DIR:-/opt/subs-bot}"
-VENV_DIR="${INSTALL_DIR}/.venv"
+REPO_URL="${REPO_URL:-https://github.com/Wumingyd/subs-bot.git}"
 
 echo "=== subs-bot deploy ==="
 echo "  install dir: ${INSTALL_DIR}"
+echo "  repo       : ${REPO_URL}"
 
+# 0) 系统依赖（Debian/Ubuntu；CentOS/RHEL 请换 dnf/yum）
+if command -v apt-get >/dev/null 2>&1; then
+    echo ">>> 安装系统依赖 python3-venv..."
+    apt-get update -q
+    apt-get install -y -q python3 python3-venv git curl
+fi
+
+# 1) 拉取/更新代码
 if [ -d "${INSTALL_DIR}/.git" ]; then
     echo ">>> git pull..."
     cd "${INSTALL_DIR}" && git pull --ff-only
 else
-    REPO_URL="${REPO_URL:-$(git config --get remote.origin.url || echo '')}"
-    if [ -z "${REPO_URL}" ]; then
-        echo "ERROR: clone this repo first or set REPO_URL env var"
-        exit 1
-    fi
-    echo ">>> git clone ${REPO_URL} -> ${INSTALL_DIR}"
+    echo ">>> git clone ${REPO_URL}"
     git clone "${REPO_URL}" "${INSTALL_DIR}"
 fi
-
 cd "${INSTALL_DIR}"
 
-echo ">>> creating venv..."
-python3 -m venv "${VENV_DIR}"
-"${VENV_DIR}/bin/pip" install --upgrade pip -q
-"${VENV_DIR}/bin/pip" install -r requirements.txt -q
+# 2) 创建 venv 并装依赖
+echo ">>> 创建 venv..."
+python3 -m venv .venv
+.venv/bin/pip install --upgrade pip -q
+.venv/bin/pip install -r requirements.txt -q
 
+# 3) 准备 .env（不存在才生成模板）
 if [ ! -f "${INSTALL_DIR}/.env" ]; then
-    echo ">>> copying .env.example -> .env"
     cp .env.example .env
-    echo "  !! Edit .env: set BOT_TOKEN, ALLOWED_USER_IDS, PUBLIC_BASE_URL"
-    echo "  !! Then re-run: ./deploy.sh"
+    echo "!! 已生成 .env 模板，请编辑："
+    echo "   nano ${INSTALL_DIR}/.env"
+    echo "   必须填：BOT_TOKEN, BOT_USERNAME, ALLOWED_USER_IDS, PUBLIC_BASE_URL"
+    echo "   填完后重新运行本脚本即可继续"
     exit 0
 fi
 
-echo ">>> installing systemd service..."
+# 4) 安装 systemd 服务
+echo ">>> 安装 systemd 服务..."
 cat > /etc/systemd/system/subs-bot.service <<UNIT
 [Unit]
 Description=Telegram Subs Bot
@@ -50,7 +61,7 @@ Wants=network-online.target
 Type=simple
 WorkingDirectory=${INSTALL_DIR}
 EnvironmentFile=${INSTALL_DIR}/.env
-ExecStart=${VENV_DIR}/bin/python ${INSTALL_DIR}/bot.py
+ExecStart=${INSTALL_DIR}/.venv/bin/python ${INSTALL_DIR}/bot.py
 Restart=always
 RestartSec=3
 User=root
@@ -64,9 +75,15 @@ systemctl enable subs-bot
 systemctl restart subs-bot
 
 sleep 2
-echo ">>> status:"
+echo ">>> 状态："
 systemctl is-active subs-bot
-echo "=== done ==="
-echo "  service:  systemctl status subs-bot"
-echo "  logs:     journalctl -u subs-bot -f"
-echo "  health:   curl http://localhost:8787/health"
+
+echo "=== 完成 ==="
+echo "  服务状态:  systemctl status subs-bot"
+echo "  实时日志:  journalctl -u subs-bot -f"
+echo "  健康检查:  curl http://127.0.0.1:8787/health"
+echo ""
+echo "  ⚠️ 若需手机客户端使用订阅链接，请确保："
+echo "     1) .env 里 PUBLIC_BASE_URL 填 http://<你的公网IP>:8787 或 http://<你的域名>:8787"
+echo "     2) 防火墙放行 8787 端口："
+echo "        ufw allow 8787/tcp   (或 iptables -A INPUT -p tcp --dport 8787 -j ACCEPT)"
