@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 from typing import Any
 
 # ── 规则源 ──
@@ -21,8 +20,9 @@ AD_RULE_REPO = "https://raw.githubusercontent.com/217heidai/adblockfilters/main/
 
 # 本机规则集代理前缀（国内客户端可直连，避免 GitHub 超时）。
 # 由 nginx 的 /adrules/ 路由提供（当前指向 Node 版 bot 的规则集缓存服务）。
-# 留空则直连 GitHub。
-AD_RULE_PROXY = os.environ.get("AD_RULE_PROXY", "https://example.com").rstrip("/")
+# 留空则直连 GitHub。默认留空而不是占位域名：生成 example.com 的规则集地址，
+# 用户配置里会变成永远 404 的引用，比直连上游更难发现。
+AD_RULE_PROXY = os.environ.get("AD_RULE_PROXY", "").rstrip("/")
 
 # 各格式对应的规则集文件。lite=仅国内域名（体积小）；full=全量
 AD_RULE_FILES: dict[str, dict[str, str]] = {

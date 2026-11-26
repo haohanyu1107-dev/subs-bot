@@ -13,9 +13,9 @@ import sys
 import tempfile
 from pathlib import Path
 
-SRC_DB = "/opt/subs-bot/data/subs.db"
 TMP = Path(tempfile.mkdtemp(prefix="authe2e-"))
-shutil.copy(SRC_DB, TMP / "subs.db")
+# Seed a new SQLite database through Store; never open production with Store
+# even for a read, because Store.connection() runs migrations.
 
 os.environ["BOT_TOKEN"] = "TEST:TOKEN"
 os.environ["ALLOWED_USER_IDS"] = "123456789"
@@ -134,12 +134,9 @@ async def main():
     ck(B.allowed(ADMIN) is True, "管理员始终可用")
     ck(B.is_admin(ADMIN) is True, "管理员可继续审批")
 
-    print("\n=== 7. 生产库未被污染 ===")
-    prod = Store(SRC_DB)
-    prod_ids = await prod.auth_approved_ids()
-    ck(NEWBIE not in prod_ids, f"测试账号未写入生产库 (生产名单: {sorted(prod_ids)})")
-    prod_rec = await prod.auth_get(NEWBIE)
-    ck(prod_rec is None, "生产库无测试账号记录")
+    print("\n=== 7. 测试隔离 ===")
+    ck(Path(B.store.path).resolve().is_relative_to(TMP.resolve()), "Store 仅指向临时目录")
+    ck(Path(os.environ["DB_PATH"]).resolve().is_relative_to(TMP.resolve()), "DB_PATH 与临时目录一致")
 
     print(f"\n总计: {pass_n} 通过 / {fail_n} 失败")
     return 1 if fail_n else 0

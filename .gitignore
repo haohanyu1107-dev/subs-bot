@@ -8,3 +8,8 @@ __pycache__/
 *.db
 *.log
 *.bak*
+archive/
+*.log
+__pycache__/
+.venv/
+data/

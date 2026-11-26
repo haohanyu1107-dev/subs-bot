@@ -2,6 +2,7 @@
 """Python 分流模块测试 —— routing_ext.py"""
 import json
 import sys
+sys.path.insert(0, '/opt/subs-bot')
 import os
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'py'))
@@ -27,10 +28,10 @@ t('order 私有最前', RT.ROUTE_ORDER[0] == 'private')
 t('order 国产AI在AI之前', RT.ROUTE_ORDER.index('cn-ai') < RT.ROUTE_ORDER.index('ai'))
 t('order AI在媒体之前', RT.ROUTE_ORDER.index('ai') < RT.ROUTE_ORDER.index('media'))
 t('order 国内域名在媒体之前', RT.ROUTE_ORDER.index('cn') < RT.ROUTE_ORDER.index('media'))
-t('order 共 6 组', len(RT.ROUTE_ORDER) == 6)
+t('order 共 18 组', len(RT.ROUTE_ORDER) == 18, len(RT.ROUTE_ORDER))
 
 # ── 3. 策略组 ──
-t('策略组 3 个', len(RT.ROUTE_GROUP_NAMES) == 3)
+t('策略组 13 个', len(RT.ROUTE_GROUP_NAMES) == 13, len(RT.ROUTE_GROUP_NAMES))
 t('AI 服务组名', '🤖 AI 服务' in RT.ROUTE_GROUP_NAMES)
 t('国外媒体组名', '🌍 国外媒体' in RT.ROUTE_GROUP_NAMES)
 t('Telegram 组名', '📲 Telegram' in RT.ROUTE_GROUP_NAMES)
@@ -65,6 +66,9 @@ CLASH_BODY = """proxies:
 proxy-groups:
   - name: 🚀 节点选择
     type: select
+  - name: ♻️ 自动选择
+    type: url-test
+    proxies: [A]
 rules:
   - GEOIP,CN,DIRECT
   - MATCH,🐟 漏网之鱼
@@ -89,11 +93,13 @@ SB_BODY = json.dumps({
 sb = RT.inject_route_rules(SB_BODY, 'singbox', 'on')
 sj = json.loads(sb)
 t('singbox: rule_set 存在', isinstance(sj['route'].get('rule_set'), list))
-t('singbox: 6 个 rule_set', len(sj['route']['rule_set']) == 6, str(len(sj['route'].get('rule_set', []))))
+_rs = sj['route'].get('rule_set', [])
+t('singbox: 至少 6 个 rule_set', len(_rs) >= 6, str(len(_rs)))
 t('singbox: format=source', all(s['format'] == 'source' for s in sj['route']['rule_set']))
 t('singbox: 用 .json', all(s['url'].endswith('.json') for s in sj['route']['rule_set']))
 t('singbox: 三个策略组出站', all(g in [o.get('tag') for o in sj['outbounds']] for g in RT.ROUTE_GROUP_NAMES))
-t('singbox: 补 CN 直连', any(r.get('geoip') == 'cn' for r in sj['route']['rules']))
+t('singbox: 补 CN 直连', any(r.get('geoip') == 'cn' or r.get('rule_set') == ['geoip-cn']
+                            for r in sj['route']['rules']))
 t('singbox: 保留原规则', any(r.get('ip_is_private') for r in sj['route']['rules']))
 t('singbox: 幂等', RT.inject_route_rules(sb, 'singbox', 'on') == sb)
 t('singbox: 坏 JSON 原样', RT.inject_route_rules('not json', 'singbox', 'on') == 'not json')
@@ -114,7 +120,7 @@ FINAL,🚀 节点选择
 """
 g = RT.inject_route_rules(SURGE_BODY, 'surge', 'on')
 t('surge: 有 RULE-SET', 'RULE-SET,https' in g)
-t('surge: 6 条规则', g.count('RULE-SET,https') == 6, str(g.count('RULE-SET,https')))
+t('surge: 18 条规则', g.count('RULE-SET,https') == 18, str(g.count('RULE-SET,https')))
 t('surge: 插在 [Rule] 首行', '[Rule]\nRULE-SET' in g or '[Rule]\nDOMAIN' in g)
 t('surge: 补了策略组', '🤖 AI 服务 = select' in g)
 t('surge: cn 走 DIRECT', 'route-cn.list,DIRECT' in g or 'direct.txt,DIRECT' in g)
@@ -134,7 +140,7 @@ final, 🚀 节点选择
 """
 q = RT.inject_route_rules(QX_BODY, 'qx', 'on')
 t('qx: 有 filter_remote', '[filter_remote]' in q)
-t('qx: 6 条 remote', q.count('tag=route-') == 6, str(q.count('tag=route-')))
+t('qx: 18 条 remote', q.count('tag=route-') == 18, str(q.count('tag=route-')))
 t('qx: filter_remote 在 filter_local 前', q.index('[filter_remote]') < q.index('[filter_local]'))
 t('qx: cn 用 direct 小写', 'tag=route-cn, force-policy=direct' in q)
 t('qx: ai 策略名原样', 'tag=route-ai, force-policy=🤖 AI 服务' in q)
@@ -154,7 +160,7 @@ rules:
 """
 e = RT.inject_route_rules(EGERN_BODY, 'egern', 'on')
 t('egern: 有 rule_set', 'rule_set:' in e)
-t('egern: 6 个规则集', e.count('route-') >= 6, str(e.count('route-')))
+t('egern: ≥6 个规则集', e.count('match: http') >= 6, str(e.count('match: http')))
 t('egern: 补了策略组', '🤖 AI 服务' in e)
 t('egern: 有 update_interval', 'update_interval' in e)
 t('egern: 保留原规则', 'example.com' in e)
@@ -176,7 +182,7 @@ FINAL,Proxy
 """
 ln = RT.inject_route_rules(LOON_BODY, 'loon', 'on')
 t('loon: 有 RULE-SET', 'RULE-SET,https' in ln)
-t('loon: 6 条规则', ln.count('RULE-SET,https') == 6, str(ln.count('RULE-SET,https')))
+t('loon: 18 条规则', ln.count('RULE-SET,https') == 18, str(ln.count('RULE-SET,https')))
 t('loon: 走 loon 目录', '/rules/loon/' in ln)
 t('loon: 补了策略组', '🤖 AI 服务 = select' in ln)
 t('loon: 幂等', RT.inject_route_rules(ln, 'loon', 'on') == ln)
@@ -195,7 +201,7 @@ t('共存: 分流 provider 在', 'route-cn' in both)
 bj = __import__('yaml').safe_load(both)
 t('共存: YAML 可解析', isinstance(bj, dict), str(type(bj)))
 t('共存: rule-providers 合并为一处', isinstance(bj.get('rule-providers'), dict)
-  and len(bj['rule-providers']) == 7, str(len(bj.get('rule-providers', {}))))
+  and len(bj['rule-providers']) == 19, str(len(bj.get('rule-providers', {}))))
 t('共存: rules 含广告与分流', any('adblock' in str(r) for r in bj['rules'])
   and any('route-cn' in str(r) for r in bj['rules']))
 

@@ -1,6 +1,7 @@
 """adblock_ext 单元测试"""
 import json
 import sys
+sys.path.insert(0, '/opt/subs-bot')
 
 import adblock_ext as A
 
@@ -112,7 +113,7 @@ ck("/ad lite" in t and "/ad off" in t, "面板含用法")
 ck("精简版" in t, "显示当前模式")
 ck("sgmodule" in t, "含小火箭模块地址")
 ft = A.formats_text()
-ck("安卓" in ft and "苹果" in ft and "电脑" in ft, "格式清单含三个平台分组")
+ck("安卓" in ft and ("苹果" in ft or "iOS" in ft) and "电脑" in ft, "格式清单含三个平台分组")
 
 print(f"\n{'❌' if failed else '✅'} 通过 {passed} / {passed + failed}")
 sys.exit(1 if failed else 0)

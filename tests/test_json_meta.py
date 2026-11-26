@@ -1,6 +1,6 @@
 import sys, os
-sys.path.insert(0, '/tmp/convtest')
-os.chdir('/tmp/convtest')
+sys.path.insert(0, '/opt/subs-bot')
+os.chdir('/opt/subs-bot')
 import convert as C
 
 GB = 1024 ** 3
@@ -19,8 +19,8 @@ j1 = '{"outbounds":[{"type":"vless","tag":"HK-01","server":"1.2.3.4","server_por
 m1 = C.parse_json_meta(j1)
 print('  meta:', {k: (v if k == 'title' else v) for k, v in m1.items()})
 ok(m1['title'] == '我的机场', '提取名称')
-ok(m1['traffic_total'] == 1000*GB, '提取总量')
-ok(m1['traffic_used'] == 300*GB, '提取已用')
+ok(m1['traffic_total'] == 1000.0, '提取总量(GB)')
+ok(m1['traffic_used'] == 300.0, '提取已用(GB)')
 ok(m1['expire'] == 1800000000, '提取到期')
 
 print()
@@ -28,13 +28,13 @@ print('=== 2. Clash JSON 带元信息 ===')
 j2 = '{"proxies":[{"name":"HK-A","type":"ss","server":"1.1.1.1","port":443}],"title":"测试机场","traffic":{"used":%d,"total":%d}}' % (50*GB, 500*GB)
 m2 = C.parse_json_meta(j2)
 ok(m2['title'] == '测试机场', '提取名称')
-ok(m2['traffic_total'] == 500*GB, '提取总量')
+ok(m2['traffic_total'] == 500.0, '提取总量(GB)')
 
 print()
 print('=== 3. GB 小数值自动换算 ===')
 j3 = '{"proxies":[{"name":"X","type":"ss","server":"1.1.1.1","port":1}],"subscription":{"total":1000,"upload":100,"download":200}}'
 m3 = C.parse_json_meta(j3)
-ok(m3['traffic_total'] == 1000*GB, '小于 1e9 按 GB 换算 (%s)' % m3['traffic_total'])
+ok(m3['traffic_total'] == 1000.0, '小于 1e9 按 GB 换算 (%s)' % m3['traffic_total'])
 
 print()
 print('=== 4. 毫秒时间戳 ===')

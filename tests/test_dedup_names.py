@@ -1,6 +1,6 @@
 import sys, os
-sys.path.insert(0, '/tmp/convtest3')
-os.chdir('/tmp/convtest3')
+sys.path.insert(0, '/opt/subs-bot')
+os.chdir('/opt/subs-bot')
 import convert as C
 
 pass_ = fail = 0

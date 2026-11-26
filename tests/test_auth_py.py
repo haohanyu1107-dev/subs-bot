@@ -9,14 +9,17 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
+sys.path.insert(0, '/opt/subs-bot')
 import tempfile
 from pathlib import Path
 
 # 测试用临时库，避免碰生产数据
 _TMP = Path(tempfile.mkdtemp(prefix="auth-test-"))
-os.environ.setdefault("BOT_TOKEN", "TEST:TOKEN")
-os.environ.setdefault("ALLOWED_USER_IDS", "123456789")
-os.environ.setdefault("DB_PATH", str(_TMP / "subs.db"))
+# This fixture has a different administrator from the suite-wide safe default.
+os.environ["BOT_TOKEN"] = "TEST:TOKEN"
+os.environ["ALLOWED_USER_IDS"] = "123456789"
+os.environ["DB_PATH"] = str(_TMP / "subs.db")
+os.environ["DATA_DIR"] = str(_TMP)
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 

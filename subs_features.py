@@ -15,7 +15,6 @@ import socket
 import time
 from dataclasses import dataclass, field
 from typing import Any, Iterable
-from urllib.parse import urlparse
 
 import aiohttp
 
@@ -310,16 +309,20 @@ def parse_rule_command(raw: str) -> SubscriptionRule | None:
     return SubscriptionRule(action=action, value=value, replacement=replacement)
 
 
-def format_probe_report(results: list[ProbeResult]) -> str:
+def format_probe_report(results: list[ProbeResult], mode: str = "tcp") -> str:
     if not results:
         return "没有可测试的节点。"
     ok = [result for result in results if result.ok]
     failed = [result for result in results if not result.ok]
-    display_ok = sorted(ok, key=lambda item: item.latency_ms or 0)[:18]
-    display_failed = failed[:6]
+    # 手机一屏放得下 10 活 + 5 死，再多就得滑动，体验差
+    display_ok = sorted(ok, key=lambda item: item.latency_ms or 0)[:10]
+    display_failed = failed[:5]
     lines = [
-        f"📶 <b>延迟测试</b> — 成功 {len(ok)} / 失败 {len(failed)}",
-        f"<i>共测试 {len(results)} 个节点，TCP 连接耗时按升序展示。</i>",
+        f"📶 <b>{'真实延迟测试' if mode == 'real' else '延迟测试'}</b> — 成功 {len(ok)} / 失败 {len(failed)}",
+        (f"<i>共测试 {len(results)} 个节点，"
+         + ("经 mihomo 代理真实出网（HTTP 204 才计活），按端到端耗时升序。"
+            if mode == "real" else "TCP 连接耗时按升序展示（未做真实出网验证）。")
+         + "</i>"),
         "",
     ]
     for result in display_ok:
