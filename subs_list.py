@@ -22,9 +22,16 @@ from typing import Any
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
 import adblock_ext as AB
+import time
+from urllib.parse import urlparse
+
 from subs_format import (
-    format_key, format_deeplink, normalize_format, _expire_hint_of,
+    MANUAL_UNLIMITED, eff_expire, eff_expire_unlimited, eff_total, eff_unlimited,
+    eff_used, flow_hint_text, format_key, hum_gb, manual_expire_of,
+    manual_is_unlimited, manual_total_of, normalize_format, remain_traffic_gb,
+    _expire_hint_of,
 )
+from convert import format_expire, is_unlimited_total, remain_text
 
 _MISSING = object()
 
@@ -402,7 +409,7 @@ def detail_text(
     nodes: list[dict[str, Any]] | None = None,
 ) -> str:
     if nodes is None:
-        nodes = nodes_of(sub)
+        nodes = _parent("nodes_of")(sub)
     used = eff_used(sub)
     total = eff_total(sub)
     unlimited = eff_unlimited(sub)
@@ -458,7 +465,7 @@ def detail_text(
         lines.extend(["", " · ".join(notes)])
     if sub.get("last_error"):
         lines.extend(["", f"⚠️ 刷新失败：{html.escape(str(sub['last_error']))}"])
-        ev_line = error_evidence_line(sub)
+        ev_line = _parent("error_evidence_line")(sub)
         if ev_line:
             lines.append(ev_line)
     url = html.escape(str(sub['url']), quote=True)

@@ -21,6 +21,7 @@ from telegram.constants import ParseMode
 from telegram.ext import ContextTypes
 from telegram import Update
 from contextlib import suppress
+from types import SimpleNamespace
 import html
 import logging
 
@@ -167,7 +168,16 @@ async def handle(data: str, q, context: ContextTypes.DEFAULT_TYPE,
         return
     if data == "upd:run":
         await q.edit_message_text("🔄 开始更新所有订阅…")
-        await run_update_all(update, context)
+        # handle() 里没有 update 对象（形参是 data/q/context/user_id/allowed），
+        # 用 callback query 组一个最小垫片；run_update_all 只用
+        # effective_user / effective_message 两个属性。
+        shim = SimpleNamespace(
+            effective_user=q.from_user,
+            effective_message=q.message,
+            callback_query=q,
+            effective_chat=getattr(q.message, "chat", None),
+        )
+        await run_update_all(shim, context)
         return
     if data == "upd:deadnodes":
         subs = await store.list_subs(user_id, with_nodes=True)
