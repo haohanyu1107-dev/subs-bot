@@ -5587,6 +5587,30 @@ BOT_COMMANDS: list[tuple[str, str]] = [
     ("deadnodes", "失效节点清单：逐节点列出测不通的"),
     ("start", "开始使用 / 主菜单"),
 ]
+def check_command_table(app: Application) -> list[str]:
+    """☰ 菜单（BOT_COMMANDS）里的每条命令都必须有 handler，否则就是死命令。
+
+    2026-11-27：菜单、help 文本、handler 注册三处各写一份，没有任何交叉校验。
+    返回缺失的命令名列表（空列表=一致），同时把告警打进日志。
+    """
+    registered: set[str] = set()
+    for group in getattr(app, "handlers", {}).values():
+        for handler in group:
+            names = getattr(handler, "commands", None)
+            if names:
+                registered |= {str(name).lower() for name in names}
+    menu = [str(name).lower() for name, _desc in BOT_COMMANDS]
+    missing = [name for name in menu if name not in registered]
+    # 这三条是历史别名/内部命令，故意不在 ☰ 里出现
+    internal = {"nf", "exit", "badnodes"}
+    extra = sorted(registered - set(menu) - internal)
+    if missing:
+        log.error("命令菜单漂移：%s 在 ☰ 里但没有 handler（点了没反应）", missing)
+    if extra:
+        log.info("未在 ☰ 登记但可用的命令: %s", extra)
+    return missing
+
+
 async def register_commands(app: Application) -> None:
     """Register the ☰ menu. Failures must never block startup."""
     missing = menu_texts_missing()
@@ -5785,6 +5809,10 @@ def build_app() -> Application:
     app.add_handler(CommandHandler("rule", cmd_rule))
     app.add_handler(CommandHandler("ping", cmd_ping))
     app.add_handler(CommandHandler("exit", cmd_exit))
+    # 2026-11-27：☰ 里的历史别名，之前只有菜单项没有 handler（点了没反应）
+    app.add_handler(CommandHandler("agg", cmd_export))
+    app.add_handler(CommandHandler("find", cmd_search))
+    app.add_handler(CommandHandler("probe", cmd_exit))
     app.add_handler(CommandHandler("auto", cmd_auto))
     app.add_handler(CommandHandler("lock", cmd_lock))
     app.add_handler(CommandHandler("nodes", cmd_nodes))
@@ -5821,6 +5849,7 @@ async def amain() -> None:
         await app.initialize()
         await app.start()
         await register_commands(app)
+        check_command_table(app)
         # 加载授权名单（auth_users 表 → 内存镜像，供同步的 allowed() 使用）
         await reload_approved()
         log.info("授权名单已加载：%d 人", len(APPROVED_IDS))

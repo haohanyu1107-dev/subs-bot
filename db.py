@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
+from contextlib import suppress
+from functools import partial
 import json
 import secrets
 import time
@@ -150,6 +153,10 @@ class Store:
         self.path = str(path or DB_PATH)
         self._ready = False
         self._init_lock = asyncio.Lock()
+        # 池里常驻的连接在进程退出时必须显式停掉，否则 aiosqlite 的非 daemon
+        # 工作线程会让解释器挂住（2026-11-27：测试跑完不退出，白等 180s 超时）。
+        self._pool: list[aiosqlite.Connection] = []
+        self._conns: set[aiosqlite.Connection] = set()
 
     async def init(self) -> None:
         """一次性建表 + 迁移 + 设持久化 pragma。
@@ -213,21 +220,72 @@ class Store:
                 await db.close()
             self._ready = True
 
-    @asynccontextmanager
-    async def connection(self) -> AsyncIterator[aiosqlite.Connection]:
-        if not self._ready:
-            await self.init()
-        db = await aiosqlite.connect(self.path)
+    # 2026-11-27：连接池。47 个调用点都用 `async with store.connection()` 的
+    # 独占语义；池只负责复用连接对象，不改变隔离性（同一时刻一条连接只借给一个协程）。
+    POOL_SIZE = 4
+
+    async def _new_connection(self) -> aiosqlite.Connection:
+        """建连接，并把 aiosqlite 的工作线程设为 daemon。
+
+        池化后连接常驻，非 daemon 线程会让解释器退出时卡在 `threading._shutdown()`
+        的 join 上（2026-11-27 实测：测试跑完不退出、systemctl restart 也要等）。
+        `aiosqlite.connect()` 在返回前就 start 了线程，之后再改 daemon 会报
+        "cannot set daemon status of active thread"，所以这里复刻它的构造方式
+        （Connection(partial(sqlite3.connect, path), 64) + await），先设 daemon 再 start。
+        """
+        db = aiosqlite.Connection(partial(sqlite3.connect, self.path), 64)
+        db._thread.daemon = True  # noqa: SLF001 — 必须在 await 之前
+        await db
+        self._conns.add(db)
         db.row_factory = aiosqlite.Row
         # 每个连接都要设，init() 只跑一次，后面的连接不会继承。
         try:
             await db.execute("PRAGMA busy_timeout=5000")
         except Exception:  # noqa: BLE001
             pass
+        return db
+
+    async def _acquire(self) -> aiosqlite.Connection:
+        pool = self._pool
+        if pool:
+            return pool.pop()
+        return await self._new_connection()
+
+    async def _release(self, db: aiosqlite.Connection) -> None:
+        try:
+            if db.in_transaction:
+                # 异常路径没走到 commit/rollback，连接不能带着写事务回池
+                await db.rollback()
+            if db.in_transaction:
+                raise RuntimeError("connection still in transaction after rollback")
+        except Exception:  # noqa: BLE001
+            with suppress(Exception):
+                await db.close()
+            return
+        pool = self._pool
+        if len(pool) < self.POOL_SIZE:
+            pool.append(db)
+        else:
+            with suppress(Exception):
+                await db.close()
+
+    async def close(self) -> None:
+        """关掉池里的空闲连接（进程退出时调用，可重复调用）。"""
+        pool = self.__dict__.pop("_pool", [])
+        for db in pool:
+            self._conns.discard(db)
+            with suppress(Exception):
+                await db.close()
+
+    @asynccontextmanager
+    async def connection(self) -> AsyncIterator[aiosqlite.Connection]:
+        if not self._ready:
+            await self.init()
+        db = await self._acquire()
         try:
             yield db
         finally:
-            await db.close()
+            await self._release(db)
 
     async def list_subs(self, user_id: int, with_nodes: bool = True) -> list[dict[str, Any]]:
         """List subscriptions.
