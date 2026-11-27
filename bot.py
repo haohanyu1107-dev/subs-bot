@@ -111,6 +111,17 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 log = logging.getLogger("subs-bot")
 store = Store()
+
+# [2026-11-27 P0#3] update_sub 是所有订阅字段写路径（rename/setflow/setexp/url 等）
+# 的唯一入口。原实现在这些路径上不失效 HTTP 缓存，用户改完名字/流量后客户端
+# 拉到的还是 sub_meta_headers 里的旧 title/expire。包一层统一失效。
+_orig_update_sub = store.update_sub
+async def _update_sub_and_invalidate(user_id: int, sub_id: int, **fields: Any):
+    row = await _orig_update_sub(user_id, sub_id, **fields)
+    if row is not None and fields:
+        invalidate_sub_cache("update_sub:" + ",".join(sorted(fields)))
+    return row
+store.update_sub = _update_sub_and_invalidate
 guardx.configure(store)
 # 已授权用户的内存镜像（auth_users 表里 status='approved' 的 user_id）。
 # allowed() 是同步函数且被几十处调用，所以这里用镜像而不是每次查库；
@@ -140,12 +151,23 @@ _SUB_CACHE_TTL = 180      # 秒；0 = 关闭缓存（回退旧行为）
 _SUB_CACHE_MAX = 512      # 条目上限，超出淘汰最旧一条
 
 
+_CACHE_GEN = 0
+
 def invalidate_sub_cache(reason: str = "") -> None:
-    """清空单订阅渲染缓存；写操作后调用，保证下次拉取重建。"""
+    """清空单订阅渲染缓存；写操作后调用，保证下次拉取重建。
+
+    [2026-11-27 P0#3] 递增代次：in-flight 渲染完成时若发现代次已变，
+    旧渲染结果作废不写回，避免把失效前的旧内容盖回新缓存。"""
+    global _CACHE_GEN
+    _CACHE_GEN += 1
     if _SUB_CACHE:
         _SUB_CACHE.clear()
-        if reason:
-            log.debug("sub-cache invalidated: %s", reason)
+    # [2026-11-27 P0#3] 聚合缓存同样整表清空：rename/流量/分流等都会改变聚合
+    # 头与内容，旧逻辑只清 _SUB_CACHE，聚合 5min TTL 内命中旧 title/节点。
+    if _AGG_CACHE:
+        _AGG_CACHE.clear()
+    if reason:
+        log.debug("sub-cache invalidated: %s", reason)
 
 
 def _etag_of(body: str) -> str:
@@ -6200,6 +6222,7 @@ def render_nodes(nodes: list[dict[str, Any]], kind: str, self_url: str = "") -> 
     return ensure_self_direct(to_clash(nodes), kind)
 async def render_sub_content(user_id: int, sub: dict[str, Any], kind: str) -> str:
     """Render one subscription in the requested format (mirrors http_sub)."""
+    _gen = _CACHE_GEN  # [2026-11-27 P0#3] 记下渲染开始时的代次
     maps = {m["node_name"]: m["remark"] for m in await store.list_path_maps(user_id)}
     if is_collect_sub(sub):
         nodes = await collect_nodes(user_id)
@@ -6301,6 +6324,7 @@ async def http_sub(request: web.Request) -> web.Response:
                 return web.Response(status=304, headers=_h)
             _h["X-Sub-Cache"] = "hit"
             return web.Response(text=_body, content_type=_ctype, headers=_h)
+    _gen = _CACHE_GEN  # [2026-11-27 P0#3] 记下渲染开始时的代次
     maps = {m["node_name"]: m["remark"] for m in await store.list_path_maps(user_id)}
     if is_collect_sub(sub):
         nodes = await collect_nodes(user_id)
@@ -6324,7 +6348,8 @@ async def http_sub(request: web.Request) -> web.Response:
     headers["X-Node-Count"] = str(len(_capped(nodes)))
     headers["ETag"] = _etag_of(body)
     headers["X-Sub-Cache"] = "miss"
-    if _SUB_CACHE_TTL > 0:
+    if _SUB_CACHE_TTL > 0 and _gen == _CACHE_GEN:
+        # [2026-11-27 P0#3] 渲染期间若发生失效（代次变化），旧结果作废不写回
         if len(_SUB_CACHE) >= _SUB_CACHE_MAX:
             _oldest = min(_SUB_CACHE, key=lambda k: _SUB_CACHE[k][0])
             _SUB_CACHE.pop(_oldest, None)
@@ -6377,6 +6402,7 @@ async def http_agg(request: web.Request) -> web.Response:
     # loon/surfboard/shadowrocket/uri）首次访问返回 202 + "warming up" 文本，
     # 客户端会把那段文字当配置导入 → 0 节点。实测聚合路径不访问网络
     # （节点全在 SQLite 里），1295 节点全量渲染只需 ~220ms，同步构建完全可行。
+    _gen = _CACHE_GEN  # [2026-11-27 P0#3] 聚合渲染前记代次
     nodes = await mapped_nodes_for_user(user_id)
     nodes = filter_anytls(nodes, await anytls_mode_of(user_id))
     truncated = False
@@ -6402,10 +6428,12 @@ async def http_agg(request: web.Request) -> web.Response:
         "text/yaml" if kind == "clash" else "text/plain"
     )
     if warm_request:
-        _AGG_CACHE[cache_key] = (time.time(), body, content_type, headers)
+        if _gen == _CACHE_GEN:  # [P0#3] 渲染期间失效则旧结果不写回
+            _AGG_CACHE[cache_key] = (time.time(), body, content_type, headers)
         return web.Response(text=body, content_type=content_type, headers=headers)
     # 同步构建的结果也入缓存（缓存命中在上面已经提前返回）
-    _AGG_CACHE[cache_key] = (time.time(), body, content_type, headers)
+    if _gen == _CACHE_GEN:
+        _AGG_CACHE[cache_key] = (time.time(), body, content_type, headers)
     response_headers = dict(headers)
     response_headers["x-aggregate-cache"] = "miss"
     return web.Response(text=body, content_type=content_type, headers=response_headers)
