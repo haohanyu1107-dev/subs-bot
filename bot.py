@@ -273,6 +273,36 @@ MAIN_KB = ReplyKeyboardMarkup(
     ],
     resize_keyboard=True,
 )
+def keyboard_menu_texts() -> set[str]:
+    """把 ReplyKeyboardMarkup 的按钮文案（含去掉 emoji 前缀的变体）摊平成集合。
+
+    2026-11-27：以前 handle_text 里是手抄的一份字面量，按钮改名就漂移。
+    """
+    out: set[str] = set()
+    for row in getattr(MAIN_KB, "keyboard", None) or []:
+        for btn in row:
+            text = str(getattr(btn, "text", "") or "").strip()
+            if not text:
+                continue
+            out.add(text)
+            head, _, tail = text.partition(" ")
+            if tail and not any("\u4e00" <= ch <= "\u9fff" for ch in head):
+                out.add(tail.strip())
+    return out
+
+
+# 非按钮入口的别名（导出、合集、订阅锁等由其它键盘或命令行触发）
+MENU_TEXT_EXTRA = frozenset({
+    "📋 订阅列表", "⏳ 临期列表", "🔗 短链", "📦 导出", "📤 导出链接",
+    "帮助", "合集", "分流", "格式", "授权", "订阅锁", "lock",
+})
+
+
+def menu_texts_missing() -> list[str]:
+    """MAIN_KB 里有、但 handle_text 菜单集合里没有的按钮（启动时校验用）。"""
+    return sorted(keyboard_menu_texts() - MENU_TEXTS)
+
+
 HELP_TEXT = (
     "📌 支持直接发送任意数量的订阅链接\n"
     "📄 支持上传 <code>.txt</code> / <code>.log</code> / <code>.yaml</code> / <code>.yml</code> 文本文档自动识别订阅链接和节点\n"
@@ -2771,6 +2801,8 @@ async def show_detail(update: Update, user_id: int, idx: int, page: int = 0) -> 
         reply_markup=detail_keyboard(int(sub["id"]), page, len(nodes)),
         disable_web_page_preview=True,
     )
+MENU_TEXTS = keyboard_menu_texts() | MENU_TEXT_EXTRA
+
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if await deny(update):
         return
@@ -2781,21 +2813,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     # ── 交互状态机 ─────────────────────────────────
     state = context.user_data.get("await") if context.user_data else None
     # ReplyKeyboard 菜单按钮优先级最高：点击菜单时取消正在等待的输入。
-    menu_texts = {
-        "📦 订阅列表", "📋 订阅列表", "订阅列表", "⏳ 临期列表", "🟠 临期列表",
-        "临期列表", "🔗 短链", "短链", "📦 导出", "📤 导出链接", "导出", "导出链接",
-        "📦 聚合订阅", "聚合订阅",
-        "🔄 更新所有", "更新所有", "🔢 重置编号", "重置编号", "♻️ 撤销删除", "撤销删除",
-        "🧭 路径对应", "路径对应", "❓ 帮助菜单", "帮助菜单", "帮助",
-        "🧩 单节点合集", "单节点合集", "合集", "⚙️ 规则管理", "规则管理",
-        "📶 延迟测试", "延迟测试", "🔄 自动刷新", "自动刷新",
-        "🔑 重置令牌", "重置令牌",
-        "🛡 去广告", "去广告",
-        "🚦 分流规则", "分流规则", "分流",
-        "🧩 格式列表", "格式列表", "格式",
-        "👥 授权管理", "授权管理", "授权",
-        "🔐 订阅安全", "订阅安全", "订阅锁", "lock",
-    }
+    menu_texts = MENU_TEXTS
     if state and text in menu_texts and context.user_data is not None:
         context.user_data.pop("await", None)
         state = None
@@ -5571,6 +5589,9 @@ BOT_COMMANDS: list[tuple[str, str]] = [
 ]
 async def register_commands(app: Application) -> None:
     """Register the ☰ menu. Failures must never block startup."""
+    missing = menu_texts_missing()
+    if missing:
+        logging.getLogger(__name__).error("菜单按钮漂移（handle_text 未收录）: %s", missing)
     cmds = [BotCommand(name, desc) for name, desc in BOT_COMMANDS]
     # 2026-10-28：handler 没有限制 chat_type，群组里命令照样能用，但菜单只注册了私聊作用域，
     # 群组里点 ☰ 看不到任何命令。私聊与全部群组各注册一次，互不影响。
