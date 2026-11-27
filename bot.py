@@ -55,7 +55,6 @@ from config import (
     SUBSTORE_ENGINE_TIMEOUT,
     SUBSTORE_ENGINE_URL,
 )
-import cnretest_ext as CNR
 from convert import (
     MAX_NODES_PER_SUB,
     apply_path_maps,
@@ -3285,146 +3284,6 @@ def _probe_cache_key(sub: dict[str, Any]) -> str:
 def _remember_probe(sub: dict[str, Any], results: list[Any]) -> None:
     dead = [r for r in results if not r.ok]
     _LAST_PROBE[_probe_cache_key(sub)] = {"dead": dead, "ts": time.time(), "total": len(results)}
-# ────────── 中国侧复测（cn-retest）辅助 ──────────
-def _cn_store_key(user_id: int, sub_id: int) -> str:
-    return f"cnres:{user_id}:{sub_id}"
-def _cn_job_key(user_id: int, sub_id: int) -> str:
-    return f"cnjob:{user_id}:{sub_id}"
-async def _cn_load(user_id: int, sub_id: int) -> dict[str, Any] | None:
-    raw = await store.get_feature_setting(user_id, _cn_store_key(user_id, sub_id), "")
-    if not raw:
-        return None
-    try:
-        rec = json.loads(raw)
-    except json.JSONDecodeError:
-        return None
-    if time.time() - rec.get("ts", 0) > CNR.CN_QUEUE_TTL:
-        return None
-    return rec
-async def _cn_save(user_id: int, sub_id: int, rec: dict[str, Any]) -> None:
-    await store.set_feature_setting(user_id, _cn_store_key(user_id, sub_id),
-                                    json.dumps(rec, ensure_ascii=False))
-async def _cn_job_load(user_id: int, sub_id: int) -> dict[str, Any] | None:
-    raw = await store.get_feature_setting(user_id, _cn_job_key(user_id, sub_id), "")
-    if not raw:
-        return None
-    try:
-        rec = json.loads(raw)
-    except json.JSONDecodeError:
-        return None
-    if time.time() - rec.get("ts", 0) > CNR.CN_QUEUE_TTL:
-        return None
-    return rec
-async def _cn_job_save(user_id: int, sub_id: int, rec: dict[str, Any]) -> None:
-    await store.set_feature_setting(user_id, _cn_job_key(user_id, sub_id),
-                                    json.dumps(rec, ensure_ascii=False))
-async def _cn_nodes_for(user_id: int, sub_id: int) -> list[dict[str, Any]]:
-    if sub_id == 0:
-        return await collect_nodes(user_id)
-    sub = await store.get_sub(user_id, sub_id)
-    if not sub:
-        return []
-    return await nodes_for_probe(user_id, sub)
-async def cn_buttons(user_id: int, sub_id: int) -> list[list[InlineKeyboardButton]]:
-    """报告底部按钮 —— 2026-10-30 按需求彻底移除中国侧行：入口 / 存活查看 / 删除不可用 全部不再渲染。"""
-    return []
-async def cn_show(user_id: int, sub_id: int) -> tuple[str, list[list[InlineKeyboardButton]]]:
-    """查看/刷新结果：返回 (文案, 按钮)。"""
-    rec = await _cn_load(user_id, sub_id)
-    job = await _cn_job_load(user_id, sub_id)
-    if rec is None and job and not job.get("done"):
-        r = await CNR.result_of(job["id"])
-        if r is not None:
-            job["done"] = True
-            await _cn_job_save(user_id, sub_id, job)
-            rec = {"ts": time.time(), "id": job["id"], **r}
-            await _cn_save(user_id, sub_id, rec)
-            CNR.unmark_running(user_id, sub_id)
-    if rec is None:
-        kb = [[InlineKeyboardButton("🔄 刷新结果", callback_data=f"cnresult:{sub_id}")],
-              [InlineKeyboardButton("⬅️ 返回", callback_data=f"sub:open:{sub_id}:0" if sub_id else "collect:home")]]
-        return ("⏳ <b>中国侧复测还在进行中</b>\n<i>稍后再点「刷新结果」，或等自动推送。</i>", kb)
-    kb = []
-    if rec.get("ok"):
-        alive_n = int(rec.get("alive") or 0)
-        if alive_n:
-            kb.append([InlineKeyboardButton(f"📤 导出中国侧存活 {alive_n} 个",
-                                            callback_data=f"cnexport:{sub_id}")])
-    # 2026-10-30 同步关闭重提入口（触发中国侧复测的唯一剩余路径）
-    # kb.append([InlineKeyboardButton("🔄 重新提交", callback_data=f"cnretest:{sub_id}")])
-    back = "collect:home" if sub_id == 0 else f"sub:open:{sub_id}:0"
-    kb.append([InlineKeyboardButton("⬅️ 返回", callback_data=back)])
-    return (CNR.report_text(str(rec.get("title") or ""), rec, "done"), kb)
-async def cn_export(user_id: int, sub_id: int) -> str:
-    """导出中国侧存活为本地订阅，返回文案。"""
-    rec = await _cn_load(user_id, sub_id)
-    if not rec or not rec.get("ok"):
-        return "⚠️ 没有中国侧复测结果，请先提交复测。"
-    nodes = await _cn_nodes_for(user_id, sub_id)
-    alive = CNR.pick_alive_nodes(nodes, rec)
-    if not alive:
-        return "⚠️ 中国侧复测没有存活节点。"
-    base = COLLECT_NAME if sub_id == 0 else str((await store.get_sub(user_id, sub_id) or {}).get("name") or "订阅")
-    name = f"🇨🇳 中国侧存活·{base}"[:64]
-    # 同名旧订阅先删（与导出功能同策略）
-    for old in await store.list_subs(user_id):
-        if old.get("name") == name:
-            await store.delete_sub(user_id, int(old["id"]), purge_links=False)
-            break
-    sub = await store.add_imported_sub(user_id, name, alive)
-    token = sub.get("token") or ""
-    link = sub_smart_url(token) if token else ""
-    return (
-        "📤 <b>已导出中国侧存活节点</b>\n"
-        f"<i>{len(alive)} 个「手机网络实测能通」的节点已保存为独立订阅</i>\n\n"
-        f"🎯 订阅链接\n<code>{html.escape(link)}</code>\n\n"
-        "<i>已加入订阅列表，可随时改名/删除</i>"
-    )
-async def cn_poll_results(app: Application) -> None:
-    """后台轮询：未完成的任务有结果就编辑回原消息。"""
-    while True:
-        try:
-            await asyncio.sleep(30)
-            for user_id in await store.list_sub_user_ids():
-                if not allowed(int(user_id)):
-                    continue
-                subs = await store.list_subs(int(user_id), with_nodes=False)
-                candidates = [(int(s["id"]), str(s.get("name") or "")) for s in subs]
-                candidates.append((0, COLLECT_NAME))
-                for sub_id, name in candidates:
-                    job = await _cn_job_load(int(user_id), sub_id)
-                    if not job or job.get("done"):
-                        continue
-                    r = await CNR.result_of(job["id"])
-                    if r is None:
-                        continue
-                    job["done"] = True
-                    await _cn_job_save(int(user_id), sub_id, job)
-                    rec = {"ts": time.time(), "id": job["id"], **r}
-                    await _cn_save(int(user_id), sub_id, rec)
-                    CNR.unmark_running(int(user_id), sub_id)
-                    log.info("cn-retest %s done: alive=%s", job["id"], r.get("alive"))
-                    # 原位更新提交时的消息（文案承诺「本消息会自动更新」）；
-                    # mid 缺失或编辑失败（消息过期等）→ 退回发新消息
-                    done_text = (f"🇨🇳 <b>中国侧复测完成</b> · {html.escape(name)}\n"
-                                 f"存活 <b>{int(r.get('alive') or 0)}</b>/{(r.get('results') or []) and len(r['results']) or job.get('nodes','?')}\n"
-                                 "<i>在订阅面板点「🇨🇳」查看详情 / 导出存活</i>")
-                    edited = False
-                    mid = job.get("mid")
-                    if mid:
-                        with suppress(Exception):
-                            await app.bot.edit_message_text(
-                                chat_id=int(user_id), message_id=int(mid),
-                                text=done_text, parse_mode=ParseMode.HTML)
-                            edited = True
-                    if not edited:
-                        with suppress(Exception):
-                            await app.bot.send_message(
-                                chat_id=int(user_id), text=done_text, parse_mode=ParseMode.HTML)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:  # noqa: BLE001
-            log.warning("cn_poll_results: %s", exc)
 def _recent_dead(sub: dict[str, Any]) -> list[Any] | None:
     rec = _LAST_PROBE.get(_probe_cache_key(sub))
     if not rec:
@@ -3452,88 +3311,6 @@ async def clean_collect_dead(user_id: int) -> int:
             if await store.delete_temp_by_id(user_id, int(row["id"])):
                 removed += 1
     return removed
-def cn_dead_keys(rec: dict[str, Any]) -> set[tuple[str, int]]:
-    """中国侧复测结果里「不可用」节点的 (server, port)。delay 为零/空即不可用。"""
-    out: set[tuple[str, int]] = set()
-    for x in (rec.get("results") or []):
-        if x.get("delay"):
-            continue
-        server = str(x.get("server") or "")
-        try:
-            port = int(x.get("port") or 0)
-        except (TypeError, ValueError):
-            port = 0
-        if server:
-            out.add((server, port))
-    return out
-async def clean_cn_dead(user_id: int, sub_id: int) -> dict[str, Any]:
-    """按最近一次中国侧复测结果删除不可用节点。
-    返回 {"removed": n, "remain": m, "reason": ""}；reason 非空表示没法执行。
-    合集动 temp_nodes（链接不变）；普通订阅动 nodes_json（规则流水线重新应用）。
-    """
-    rec = await _cn_load(user_id, sub_id)
-    if not rec or not rec.get("ok"):
-        return {"removed": 0, "remain": 0, "reason": "还没有中国侧复测结果，请先复测一次"}
-    dead = cn_dead_keys(rec)
-    if not dead:
-        return {"removed": 0, "remain": 0, "reason": "中国侧没有不可用节点，无需删除"}
-    d_servers = {s for s, _ in dead}
-    d_ports = {p for _, p in dead}
-    def is_dead(node: dict[str, Any]) -> bool:
-        server = str(node.get("server") or "")
-        if server not in d_servers:
-            return False
-        try:
-            port = int(node.get("port") or 0)
-        except (TypeError, ValueError):
-            return False
-        # 结果里没记端口（0）时只按 server 判定
-        return port in d_ports or 0 in d_ports
-    if sub_id == 0:
-        removed = 0
-        for row in await store.list_temp(user_id):
-            parsed = parse_share_link(row["url"])
-            if not parsed:
-                continue
-            if is_dead(parsed) and await store.delete_temp_by_id(user_id, int(row["id"])):
-                removed += 1
-        remain_nodes = await collect_nodes(user_id)
-        await _cn_prune_stale(user_id, sub_id, rec, remain_nodes)
-        return {"removed": removed, "remain": len(remain_nodes), "reason": ""}
-    sub = await store.get_sub(user_id, sub_id)
-    if not sub:
-        return {"removed": 0, "remain": 0, "reason": "订阅不存在"}
-    current = nodes_of(sub)
-    kept = [n for n in current if not is_dead(n)]
-    removed = len(current) - len(kept)
-    if removed:
-        await store.update_sub(user_id, sub_id,
-                               nodes_json=json.dumps(kept, ensure_ascii=False))
-    refreshed = await store.get_sub(user_id, sub_id) or sub
-    remain = len(await nodes_with_rules(user_id, refreshed))
-    await _cn_prune_stale(user_id, sub_id, rec, await nodes_with_rules(user_id, refreshed))
-    return {"removed": removed, "remain": remain, "reason": ""}
-async def _cn_prune_stale(user_id: int, sub_id: int, rec: dict[str, Any],
-                          nodes: list[dict[str, Any]]) -> None:
-    """把已经不在订阅里的条目从中国侧结果中剔除。
-    否则删过的节点仍在结果里，再点「删除」会显示旧数量、点下去却删 0 条。
-    """
-    present = {(str(n.get("server") or ""), _port_int(n.get("port"))) for n in nodes}
-    results = [x for x in (rec.get("results") or [])
-               if (str(x.get("server") or ""), _port_int(x.get("port"))) in present]
-    if len(results) == len(rec.get("results") or []):
-        return
-    alive = sum(1 for x in results if x.get("delay"))
-    rec = dict(rec)
-    rec["results"] = results
-    rec["alive"] = alive
-    rec["dead"] = len(results) - alive
-    await _cn_save(user_id, sub_id, rec)
-def _port_int(value: Any) -> int:
-    try:
-        return int(value or 0)
-    except (TypeError, ValueError):
-        return 0
 async def dedupe_collect(user_id: int) -> int:
     """刷新去重：按连接身份清理合集内的存量重复条目（保留首见）。返回移除条数。
     与入库去重（add_nodes_to_collect）互补——这里面向已入库的存量数据：
@@ -4865,68 +4642,6 @@ async def _on_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE) 
                 disable_web_page_preview=True,
             )
         return
-    if data.startswith("cnresult:"):
-        sub_id = int(data.split(":")[-1])
-        await q.answer()
-        text, kb = await cn_show(user_id, sub_id)
-        with suppress(Exception):
-            await q.edit_message_text(text, parse_mode=ParseMode.HTML,
-                                      reply_markup=InlineKeyboardMarkup(kb),
-                                      disable_web_page_preview=True)
-        return
-    if data.startswith("cnexport:"):
-        sub_id = int(data.split(":")[-1])
-        await q.answer("导出中…")
-        text = await cn_export(user_id, sub_id)
-        with suppress(Exception):
-            await q.edit_message_text(text, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
-        return
-    if data.startswith("cndeletask:"):
-        sub_id = int(data.split(":")[-1])
-        rec = await _cn_load(user_id, sub_id)
-        if not rec or not rec.get("ok"):
-            await q.answer("还没有中国侧复测结果，请先复测", show_alert=True)
-            return
-        dead_n = len(cn_dead_keys(rec))
-        if not dead_n:
-            await q.answer("中国侧没有不可用节点", show_alert=True)
-            return
-        total = len(rec.get("results") or [])
-        await q.answer()
-        who = "合集" if sub_id == 0 else f"「{html.escape(str(rec.get('title') or ''))}」"
-        dead_n_text = f"只删这 {dead_n} 个"
-        with suppress(Exception):
-            await q.edit_message_text(
-                "🗑 <b>确认删除中国侧不可用节点</b>\n"
-                f"<i>{who} · 共 {total} 个，其中 {dead_n} 个在你手机网络上不通</i>\n\n"
-                + dead_n_text + "，其余节点和订阅链接都不变。\n\n"
-                f"<i>依据：{time.strftime('%m-%d %H:%M', time.localtime(rec.get('ts') or time.time()))} 的中国侧复测结果</i>",
-                parse_mode=ParseMode.HTML,
-                reply_markup=InlineKeyboardMarkup([
-                    [InlineKeyboardButton(f"✅ 确认删除 {dead_n} 个", callback_data=f"cndelete:{sub_id}")],
-                    [InlineKeyboardButton("❌ 取消", callback_data=f"cnresult:{sub_id}")],
-                ]),
-                disable_web_page_preview=True,
-            )
-        return
-    if data.startswith("cndelete:"):
-        sub_id = int(data.split(":")[-1])
-        await q.answer("删除中…")
-        res = await clean_cn_dead(user_id, sub_id)
-        back = "collect:home" if sub_id == 0 else f"sub:open:{sub_id}:0"
-        if res.get("reason"):
-            text = f"⚠️ {html.escape(res['reason'])}"
-        else:
-            text = (f"🗑 <b>已删除中国侧不可用节点</b>\n"
-                    f"<i>移除 {res['removed']} 个 · 剩 {res['remain']} 个可用节点</i>\n"
-                    "<i>订阅链接不变，客户端刷新即可。</i>")
-        kb = [[InlineKeyboardButton("🇨🇳 查看中国侧结果", callback_data=f"cnresult:{sub_id}")],
-              [InlineKeyboardButton("⬅️ 返回", callback_data=back)]]
-        with suppress(Exception):
-            await q.edit_message_text(text, parse_mode=ParseMode.HTML,
-                                      reply_markup=InlineKeyboardMarkup(kb),
-                                      disable_web_page_preview=True)
-        return
     if data.startswith("sub:ping:"):
         sub_id = int(data.split(":")[-1])
         sub = await store.get_sub(user_id, sub_id)
@@ -4944,7 +4659,6 @@ async def _on_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             rows_kb = []
             if is_collect_sub(sub) and any(not r.ok for r in results):
                 rows_kb.append([InlineKeyboardButton("🧹 清理死节点", callback_data="collect:clean")])
-            rows_kb.extend(await cn_buttons(user_id, sub_id))
             rows_kb.append([InlineKeyboardButton("⬅️ 返回订阅", callback_data=f"sub:open:{sub_id}:0")])
             await q.edit_message_text(
                 format_probe_report(results, mode=("real" if REAL_MODE["on"] else "tcp")),
@@ -5198,7 +4912,6 @@ async def _on_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE) 
                 rows_kb = []
                 if any(not r.ok for r in results):
                     rows_kb.append([InlineKeyboardButton("🧹 清理死节点", callback_data="collect:clean")])
-                rows_kb.extend(await cn_buttons(user_id, 0))
                 rows_kb.append([InlineKeyboardButton("⬅️ 返回合集", callback_data="collect:home")])
                 await q.edit_message_text(
                     format_probe_report(results, mode=("real" if REAL_MODE["on"] else "tcp")),
@@ -7561,7 +7274,6 @@ async def amain() -> None:
     runner = await start_http(app)
     refresh_task: asyncio.Task[None] | None = None
     warm_task: asyncio.Task[None] | None = None
-    cn_task: asyncio.Task[None] | None = None
     try:
         log.info("Bot starting...")
         await app.initialize()
@@ -7572,7 +7284,6 @@ async def amain() -> None:
         log.info("授权名单已加载：%d 人", len(APPROVED_IDS))
         refresh_task = asyncio.create_task(auto_refresh_loop(app))
         warm_task = asyncio.create_task(aggregate_warm_loop())
-        cn_task = asyncio.create_task(cn_poll_results(app))
         # 启动后从官方自动校准真实 Bot Username，彻底杜绝跳错频道
         try:
             me = await app.bot.get_me()
@@ -7594,11 +7305,6 @@ async def amain() -> None:
             warm_task.cancel()
             with suppress(asyncio.CancelledError):
                 await warm_task
-        if cn_task is not None:
-            cn_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await cn_task
-        with suppress(Exception):
             await app.updater.stop()
         with suppress(Exception):
             await app.stop()

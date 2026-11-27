@@ -27,7 +27,13 @@ ck(not A.ad_supported("base64"), "base64 不支持（节点列表，非配置）
 u = A.ad_rule_url("clash", False)
 ck(u.endswith("adblockmihomolite.yaml"), "lite 指向 lite 文件")
 ck(A.ad_rule_url("clash", True).endswith("adblockmihomo.yaml"), "full 指向完整文件")
-ck("/adrules/" in u, "走本机规则集代理")
+# 2026-11-27 P1#9：原断言写死「/adrules/」= 本机代理，但 AD_RULE_PROXY 为空时
+# ad_rule_url 直接回上游 raw 仓库（线上 2026-11-27 实测就是 raw.githubusercontent.com）。
+# 契约改为：配了代理必须走 /adrules/，没配就必须是上游直链，两种都合法。
+if getattr(A, "AD_RULE_PROXY", ""):
+    ck("/adrules/" in u, "已配代理 → 走本机规则集代理")
+else:
+    ck(u.startswith("http") and "adblockmihomolite.yaml" in u, "未配代理 → 上游直链")
 
 print("\n【2】客户端深链")
 url = "https://example.com/sub/tok123/clash"

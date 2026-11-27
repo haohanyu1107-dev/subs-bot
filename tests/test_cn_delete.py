@@ -1,21 +1,24 @@
-"""中国侧不可用节点删除 —— 回归测试。
+"""中国侧复测/死链清理 —— 入口关闭契约测试。
 
-覆盖：
-  1) cn_dead_keys：delay 为空/0 判不可用，server 空条目丢弃
-  2) clean_cn_dead 合集路径：删 temp_nodes 不可用条目，存活保留
-  3) clean_cn_dead 普通订阅路径：删 nodes_json，存活与规则流水线正常
-  4) 无结果 / 全存活 / 订阅不存在 → reason 非空且不改数据
-  5) 按钮与回调接线（源码级）：报告页有 cndeletask，回调 cndelete 已注册
+2026-11-27 变更：`cndelete` 死链整条清掉（152+55+61 行），
+cn_dead_keys / clean_cn_dead / cn_export / cn_poll_results /
+_cn_load / _cn_save / _cn_nodes_for / cn_show 全部删除。
+中国侧复测已于 2026-10-30 按需求关闭，这些代码从未被外部调用。
+
+本测试守住三件事：
+  1) 历史消息里残留的 cnretest: 按钮仍然可点，返回「已关闭」而不是静默失联
+  2) 死链相关函数不再复活（防止有人从旧分支 merge 回来）
+  3) 主循环不再偷偷起 cn 轮询 task
+
 用法:
-  cd /var/minis/shared/vps-subs-bot && python3 tests/test_cn_delete.py
+  python3 tests/test_cn_delete.py
 """
 import asyncio
-import json
 import os
 import sys
 import tempfile
 
-TMP = tempfile.mkdtemp(prefix="cn-delete-")
+TMP = tempfile.mkdtemp(prefix="cn-closed-")
 os.environ["DB_PATH"] = os.path.join(TMP, "test.db")
 os.environ["DATA_DIR"] = TMP
 os.environ.setdefault("BOT_TOKEN", "TEST:NO-SEND")
@@ -48,99 +51,42 @@ def ok(cond, name, extra=""):
         print("  FAIL", name, "::", str(extra)[:300])
 
 
-UID = 8599860611
+DEAD_NAMES = [
+    "cn_dead_keys", "clean_cn_dead", "cn_export", "cn_poll_results",
+    "cn_show", "cn_buttons", "_cn_load", "_cn_save", "_cn_job_load",
+    "_cn_job_save", "_cn_nodes_for", "_cn_job_key", "_cn_store_key",
+]
 
 
-def rec(results, alive, ts=None):
-    import time
-    return {"ts": ts or time.time(), "id": "JOB1", "ok": True, "alive": alive,
-            "dead": len(results) - alive, "results": results, "title": "测试订阅"}
+def main():
+    src_path = getattr(bot, "__file__", None)
+    print("module under test:", src_path)
+    src = open(src_path, encoding="utf-8").read()
 
+    print("\n[1] 入口关闭：cnretest 回调仍响应")
+    ok('data.startswith("cnretest:")' in src, "cnretest 回调分支仍在")
+    ok("中国侧复测入口已关闭" in src, "返回「已关闭」文案，不是静默失联")
+    ok("2026-10-30" in src, "关闭决定的注释仍保留（防误开）")
 
-async def main():
-    print("module under test:", getattr(bot, "__file__", "?"))
+    print("\n[2] 死链不复活")
+    for name in DEAD_NAMES:
+        ok(not hasattr(bot, name), f"{name} 已移除")
 
-    print("\n[1] cn_dead_keys")
-    r = rec([
-        {"name": "a", "delay": 88, "server": "h1.node-test.net", "port": 443},
-        {"name": "b", "delay": 0, "server": "h2.node-test.net", "port": 443},
-        {"name": "c", "delay": None, "server": "h3.node-test.net", "port": 8080},
-        {"name": "d", "server": "", "port": 443},
-        {"name": "e", "delay": 500, "server": "h4.node-test.net", "port": ""},
-    ], 2)
-    keys = bot.cn_dead_keys(r)
-    ok(keys == {("h2.node-test.net", 443), ("h3.node-test.net", 8080)}, "只挑出 2 个不可用", keys)
+    print("\n[3] 回调不再指向已删处理分支")
+    for kw in ("cndelete:", "cndeletask:", "cnresult:", "cnexport:"):
+        ok(kw not in src, f"源码无 {kw} 残留")
 
-    print("\n[2] 合集路径")
-    # 2026-11-27 P1#9：这里曾用 *.example.com —— convert.is_placeholder_host()
-    # 把 .example.com/.example.net/.example.org 整族当机场公告占位条目丢弃，
-    # 于是 collect_nodes() 恒为 0，`remain = 2` 必然失败。换成普通域名。
-    links = [
-        "vless://uuid1@h1.node-test.net:443?type=tcp#存活1",
-        "vless://uuid2@h2.node-test.net:443?type=tcp#死2",
-        "vless://uuid3@h3.node-test.net:8080?type=tcp#死3",
-        "vless://uuid4@h4.node-test.net:8443?type=tcp#无关4",
-    ]
-    await bot.add_nodes_to_collect(UID, links)
-    before = await bot.store.list_temp(UID)
-    ok(len(before) == 4, "入库 4 条", len(before))
-    await bot._cn_save(UID, 0, r)
-    res = await bot.clean_cn_dead(UID, 0)
-    after = await bot.store.list_temp(UID)
-    ok(res["removed"] == 2 and not res["reason"], "删除 2 条", res)
-    ok(len(after) == 2, "剩 2 条", len(after))
-    keep = {row["url"] for row in after}
-    ok(any("h1.node-test.net" in u for u in keep), "存活 h1 保留")
-    ok(any("h4.node-test.net" in u for u in keep), "端口不匹配的 h4 保留")
-    ok(res["remain"] == 2, "remain = 2", res["remain"])
+    print("\n[4] 主循环不再起 cn 轮询")
+    ok("cn_task" not in src, "amain 无 cn_task")
+    ok("cn_poll_results" not in src, "无 cn_poll_results 调用")
 
-    print("\n[3] 普通订阅路径")
-    sub = await bot.store.add_sub(UID, "普通订阅", "")
-    nodes = [
-        {"name": "n1", "type": "vless", "server": "h1.node-test.net", "port": 443, "uuid": "u1"},
-        {"name": "n2", "type": "vless", "server": "h2.node-test.net", "port": 443, "uuid": "u2"},
-        {"name": "n3", "type": "vless", "server": "h3.node-test.net", "port": 8080, "uuid": "u3"},
-        {"name": "n4", "type": "vless", "server": "h4.node-test.net", "port": 8443, "uuid": "u4"},
-    ]
-    await bot.store.update_sub(UID, int(sub["id"]), nodes_json=json.dumps(nodes))
-    await bot._cn_save(UID, int(sub["id"]), r)
-    res2 = await bot.clean_cn_dead(UID, int(sub["id"]))
-    fresh = await bot.store.get_sub(UID, int(sub["id"]))
-    left = bot.nodes_of(fresh)
-    ok(res2["removed"] == 2, "删除 2 条", res2)
-    ok({n["name"] for n in left} == {"n1", "n4"}, "剩 n1/n4", [n["name"] for n in left])
-    ok(res2["remain"] == 2, "remain = 2", res2["remain"])
-
-    print("\n[4] 边界")
-    async def clean_again():
-        return await bot.clean_cn_dead(UID, int(sub["id"]))
-    again = await clean_again()
-    ok(again["removed"] == 0 and "无需删除" in again["reason"], "重复点 → 无需删除", again)
-    await bot._cn_save(UID, 999, r)
-    missing = await bot.clean_cn_dead(UID, 999)
-    ok("不存在" in missing["reason"], "订阅不存在 → reason", missing)
-    await bot.store.set_feature_setting(UID, bot._cn_store_key(UID, 777), "")
-    none = await bot.clean_cn_dead(UID, 777)
-    ok("先复测" in none["reason"], "无结果 → 先复测", none)
-    await bot._cn_save(UID, 778, rec([
-        {"name": "ok", "delay": 50, "server": "h1.node-test.net", "port": 443}], 1))
-    allalive = await bot.clean_cn_dead(UID, 778)
-    ok("没有不可用" in allalive["reason"], "全存活 → 无需删除", allalive)
-
-    print("\n[5] 按钮与回调接线（源码级）")
-    src = open(getattr(bot, "__file__"), encoding="utf-8").read()
-    # 2026-11-27 P1#9：原断言要求「报告页有 cndeletask 删除按钮」，
-    # 但 2026-10-30 已按需求关掉整个中国侧入口（cn_buttons 恒空）。
-    # 契约改为：入口保持关闭 + 历史消息里的旧按钮仍然点得动（回调不能死）。
-    ok("data.startswith(\"cndeletask:\")" in src, "确认回调已注册（历史按钮不哑）")
-    ok("data.startswith(\"cndelete:\")" in src, "执行回调已注册")
-    ok('callback_data=f"cndelete:{sub_id}"' in src, "确认按钮指向 cndelete")
-    ok("async def cn_show" in src and "async def cn_buttons" in src, "入口函数仍在")
-    ok("2026-10-30" in src and "彻底移除中国侧行" in src, "入口关闭决定仍写在注释里（防误开）")
+    print("\n[5] 剩余 CN 相关代码仍可导入（无孤立依赖）")
+    ok("cnretest_ext" not in src, "cnretest_ext 导入已摘（无残留死导入）")
+    ok(callable(getattr(bot, "build_app", None)), "build_app 可调用")
 
     print(f"\n结果: {PASS} passed, {FAIL} failed")
     return FAIL == 0
 
 
 if __name__ == "__main__":
-    sys.exit(0 if asyncio.run(main()) else 1)
+    sys.exit(0 if main() else 1)
