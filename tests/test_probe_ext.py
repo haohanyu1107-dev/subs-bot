@@ -3,7 +3,6 @@
 覆盖：CJK 等宽表格对齐 / 地区识别 / banner 识别 / 单行 YAML / 探测配置 /
 分类与统计（direct/cdn/relay/mismatch）/ 消息分段预算 / 表格渲染。
 """
-import asyncio
 import json
 import sys
 import types

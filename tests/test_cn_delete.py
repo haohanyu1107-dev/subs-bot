@@ -13,7 +13,6 @@ _cn_load / _cn_save / _cn_nodes_for / cn_show 全部删除。
 用法:
   python3 tests/test_cn_delete.py
 """
-import asyncio
 import os
 import sys
 import tempfile

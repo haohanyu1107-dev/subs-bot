@@ -1,5 +1,4 @@
 """probe_image 回归测试（本地，stub convert）。"""
-import json
 import sys
 import types
 from pathlib import Path

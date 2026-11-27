@@ -110,7 +110,7 @@ async def main():
     node = {"name": "HK-1", "type": "vless", "server": "h1.probe-host.net",
             "port": 443, "uuid": "11111111-1111-1111-1111-111111111111"}
     await bot.store.update_sub(UID, sub_id, nodes_json=json.dumps([node]))
-    await bot.add_nodes_to_collect(UID, [f"vless://u1@h2.probe-host.net:443?type=tcp#n1"])
+    await bot.add_nodes_to_collect(UID, ["vless://u1@h2.probe-host.net:443?type=tcp#n1"])
     await bot.reload_approved()
 
     async def run(data):

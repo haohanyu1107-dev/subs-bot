@@ -2,7 +2,6 @@
 """最终决策：VPSDance(AI专项) vs MetaCubeX 对比 + 媒体侧最优解"""
 import subprocess
 import re
-import itertools
 
 AI_PROBES = [
     # OpenAI

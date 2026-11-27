@@ -13,7 +13,6 @@
 8. shared_http 会话复用与 close_shared_http 闭环
 """
 import asyncio
-import importlib.util
 import json
 import os
 import sys
@@ -60,7 +59,6 @@ async def fetch(token: str, kind: str = "clash", inm: str | None = None):
 
 
 async def main() -> int:
-    from aiohttp import web
 
     bot.invalidate_sub_cache()
     sub = await bot.store.add_sub(UID, "cache-test-sub", "")

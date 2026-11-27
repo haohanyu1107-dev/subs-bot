@@ -6,7 +6,6 @@
 """
 import re
 import subprocess
-import sys
 
 # 探针域名：按分类
 PROBES = {
@@ -198,7 +197,7 @@ for cat, probes in PROBES.items():
             print(f"     缺: {', '.join(miss[:6])}{' …' if len(miss) > 6 else ''}")
 
 # 反向检查：CN 规则是否误抓国外域名
-print(f"\n【反向检查】国外域名被 CN 规则误命中数（越少越好）")
+print("\n【反向检查】国外域名被 CN 规则误命中数（越少越好）")
 for name, cfg in SOURCES.items():
     doms = cache.get(f"{name}/cn")
     if doms is None:

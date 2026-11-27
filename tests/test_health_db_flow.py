@@ -4,7 +4,6 @@
 拉取订阅用假函数替换，不访问网络、不发 Telegram。
 """
 import asyncio
-import json
 import os
 import sqlite3
 import sys

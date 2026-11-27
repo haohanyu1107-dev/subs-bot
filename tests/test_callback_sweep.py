@@ -36,7 +36,6 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
 
 import bot  # noqa: E402
-import subs_list  # noqa: E402
 
 UID = 8599860611
 FAIL = 0

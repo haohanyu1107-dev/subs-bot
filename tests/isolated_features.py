@@ -1,6 +1,5 @@
 """Hermetic replacements for the old production-DB diagnostic scripts."""
 import asyncio
-import json
 import os
 import sys
 import tempfile

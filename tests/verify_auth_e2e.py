@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import asyncio
 import os
-import shutil
 import sys
 import tempfile
 from pathlib import Path
@@ -24,7 +23,6 @@ os.environ["DATA_DIR"] = str(TMP)
 
 sys.path.insert(0, "/opt/subs-bot")
 
-import auth_ext as AE          # noqa: E402
 from db import Store           # noqa: E402
 
 ADMIN = 123456789

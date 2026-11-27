@@ -14,7 +14,6 @@
 用法: cd /opt/subs-bot && .venv/bin/python tests/verify_collect_dedup.py
 """
 import asyncio
-import base64 as _b64
 import importlib.util
 import json
 import os
