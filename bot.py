@@ -96,6 +96,9 @@ import subs_auto as SA  # 自动刷新组（2026-11-27 切出）
 from subs_auto import auto_panel_view, cmd_auto_from_callback  # noqa: F401
 import subs_share as SS  # 分享组（2026-11-27 切出）
 from subs_share import format_split_share_content  # noqa: F401
+import subs_route as SR  # 开关面板组（2026-11-27 切出）
+from subs_route import anytls_panel_text  # noqa: F401
+import subs_guard as SG  # 守卫/回收站组（2026-11-27 切出）
 from db import Store, nodes_of
 import adblock_ext as AB
 import routing_ext as RT
@@ -1428,22 +1431,6 @@ async def cmd_anytls(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     else:
         msg = "🔬 <b>已恢复保留 anytls 节点</b>\n\n<i>需要 sing-box 1.12+ 或较新的 mihomo。</i>"
     await update.effective_message.reply_html(msg, reply_markup=MAIN_KB, disable_web_page_preview=True)
-def anytls_panel_text(mode: str) -> str:
-    """anytls 兼容面板（HTML）。"""
-    hide = mode == "hide"
-    return (
-        "🧬 <b>anytls 节点兼容</b>\n"
-        f"当前：<b>{'已隐藏 anytls' if hide else '保留 anytls（默认）'}</b>\n\n"
-        "<b>为什么需要这个开关</b>\n"
-        "<blockquote>anytls 是较新的协议，只有 <b>sing-box 1.12+</b> 或"
-        "较新版本的 mihomo 支持。旧内核遇到它会直接报\n"
-        "<code>unknown outbound type: anytls</code>\n"
-        "并<b>拒绝加载整份配置</b> —— 一个节点拖垮整条订阅。</blockquote>\n\n"
-        "<b>怎么选</b>\n"
-        "· 客户端能正常导入 → <b>保持默认</b>（保留 anytls）\n"
-        "· 导入报错 / 提示 unknown outbound type → 点下面的按钮<b>隐藏 anytls</b>\n\n"
-        "<i>改完到客户端里「更新」一下订阅即可生效。你的其它节点不受影响。</i>"
-    )
 async def cmd_nf(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """订阅节点过滤：/nf [订阅] add|del|clear <关键词...>（与 @haohan_subbot 的 /nf 同款 UX）。
     底层复用订阅规则引擎（exclude 动作），聚合与单订阅导出都生效。
@@ -4070,6 +4057,14 @@ async def _on_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         return
     data = q.data or ""
     user_id = update.effective_user.id if update.effective_user else 0
+    # ── 开关面板：去广告 / anytls / 分流（2026-11-27 切到 subs_route）──
+    if data.startswith("ad:") or data.startswith("anytls:") or data.startswith("route:"):
+        if await SR.handle(data, q, context, user_id, allowed):
+            return
+    # ── 安全守卫 / 回收站（2026-11-27 切到 subs_guard）──
+    if data.startswith("guard:") or data.startswith("recycle:"):
+        if await SG.handle(data, q, context, user_id, allowed):
+            return
     # ── 自动刷新面板快捷操作 ───────────────────────────────────────
     # 2026-11-27 模块化：auto:* 三个分支搬到 subs_auto.handle()
     if data.startswith("auto:"):
@@ -4697,28 +4692,6 @@ async def _on_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         text, kb = await render_list(user_id, page)
         await q.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb, disable_web_page_preview=True)
         return
-    if data.startswith("guard:"):
-        _parts = data.split(":")
-        act = _parts[1] if len(_parts) > 1 else "panel"
-        if act == "toggle":
-            which = _parts[2] if len(_parts) > 2 else ""
-            ua_on, ip_on, _b = await guardx.modes(user_id)
-            if which == "ua":
-                await guardx.set_mode(user_id, guardx.UA_KEY, not ua_on)
-            elif which == "ip":
-                await guardx.set_mode(user_id, guardx.IP_KEY, not ip_on)
-            await q.answer("已切换")
-        elif act == "resetip":
-            await guardx.reset_ip(user_id)
-            await q.answer("已解绑，下次访问重新绑定")
-        if act == "log":
-            text, kb = await guardx.log_panel(user_id)
-        else:
-            text, kb = await guardx.panel(user_id)
-        with suppress(Exception):
-            await q.edit_message_text(text, parse_mode=ParseMode.HTML,
-                                      reply_markup=kb, disable_web_page_preview=True)
-        return
     if data.startswith("sub:open:"):
         parts = data.split(":")
         sub_id = int(parts[2])
@@ -4744,14 +4717,6 @@ async def _on_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             reply_markup=detail_keyboard(sub_id, page, len(nodes)),
             disable_web_page_preview=True,
         )
-        return
-    if data.startswith("recycle:restore:"):
-        deleted_id = int(data.split(":")[-1])
-        restored = await store.restore_deleted(user_id, deleted_id)
-        if restored:
-            await q.edit_message_text(f"✅ 已恢复：{restored['name']}")
-        else:
-            await q.edit_message_text("恢复失败，记录可能已过期。")
         return
     if data.startswith("sub:vn:"):
         parts = data.split(":")
@@ -4941,74 +4906,6 @@ async def _on_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE) 
                 await _answer_quiet(q, "已刷新 · 内容无变化")
             return
         await _answer_quiet(q, "已刷新")
-        return
-    if data.startswith("ad:toggle:"):
-        parts = data.split(":")
-        mode = parts[2] if len(parts) > 2 else "lite"
-        mode = mode if mode in ("lite", "full") else "off"
-        await store.set_feature_setting(user_id, "adblock", mode)
-        invalidate_sub_cache("adblock")
-        if mode == "off":
-            label, nxt = "🛡 一键开启去广告（精简版）", "lite"
-        else:
-            label, nxt = "🚫 关闭去广告", "off"
-        kb = InlineKeyboardMarkup([[
-            InlineKeyboardButton(label, callback_data=f"ad:toggle:{nxt}"),
-        ]])
-        try:
-            await q.edit_message_text(
-                AB.ad_panel_text(mode), parse_mode=ParseMode.HTML,
-                reply_markup=kb, disable_web_page_preview=True,
-            )
-        except Exception:  # noqa: BLE001
-            await q.message.reply_html(
-                AB.ad_panel_text(mode), reply_markup=kb, disable_web_page_preview=True
-            )
-        await q.answer("已" + ("开启" if mode != "off" else "关闭") + "去广告")
-        return
-    if data.startswith("anytls:toggle:"):
-        parts = data.split(":")
-        mode = parts[2] if len(parts) > 2 else "keep"
-        mode = "hide" if mode == "hide" else "keep"
-        await store.set_feature_setting(user_id, "anytls", mode)
-        invalidate_sub_cache("anytls")
-        nxt = "keep" if mode == "hide" else "hide"
-        label = "🔬 保留 anytls（恢复默认）" if mode == "hide" else "🧬 隐藏 anytls（兼容旧内核）"
-        kb = InlineKeyboardMarkup([[
-            InlineKeyboardButton(label, callback_data=f"anytls:toggle:{nxt}"),
-        ]])
-        try:
-            await q.edit_message_text(
-                anytls_panel_text(mode), parse_mode=ParseMode.HTML,
-                reply_markup=kb, disable_web_page_preview=True,
-            )
-        except Exception:  # noqa: BLE001
-            await q.message.reply_html(
-                anytls_panel_text(mode), reply_markup=kb, disable_web_page_preview=True
-            )
-        await q.answer("已" + ("隐藏 anytls" if mode == "hide" else "保留 anytls"))
-        return
-    if data.startswith("route:toggle:"):
-        parts = data.split(":")
-        mode = parts[2] if len(parts) > 2 else "on"
-        mode = "on" if mode == "on" else "off"
-        await store.set_feature_setting(user_id, "routing", mode)
-        invalidate_sub_cache("routing")
-        nxt = "off" if mode == "on" else "on"
-        label = "🔴 关闭分流规则" if mode == "on" else "🟢 一键开启分流规则"
-        kb = InlineKeyboardMarkup([[
-            InlineKeyboardButton(label, callback_data=f"route:toggle:{nxt}"),
-        ]])
-        try:
-            await q.edit_message_text(
-                RT.route_panel_text(mode), parse_mode=ParseMode.HTML,
-                reply_markup=kb, disable_web_page_preview=True,
-            )
-        except Exception:  # noqa: BLE001
-            await q.message.reply_html(
-                RT.route_panel_text(mode), reply_markup=kb, disable_web_page_preview=True
-            )
-        await q.answer("已" + ("开启" if mode == "on" else "关闭") + "分流规则")
         return
     if data.startswith("sub:rename:"):
         parts = data.split(":")
@@ -6533,6 +6430,8 @@ def build_app() -> Application:
     # Node 端独有功能补齐（/sort /share /refresh /rename /del /undo /menu /soon /speed /panel /merge）
     SA.set_deps(store=store, allowed=allowed)
     SS.set_deps(store=store, get_bot_username=get_bot_username)
+    SR.set_deps(store=store, allowed=allowed, invalidate=invalidate_sub_cache)
+    SG.set_deps(store=store, allowed=allowed)
     import compat_ext as CE
     CE.attach(app)
     app.add_error_handler(on_error)
