@@ -62,21 +62,24 @@ async def main():
 
     print("\n[1] cn_dead_keys")
     r = rec([
-        {"name": "a", "delay": 88, "server": "h1.example.com", "port": 443},
-        {"name": "b", "delay": 0, "server": "h2.example.com", "port": 443},
-        {"name": "c", "delay": None, "server": "h3.example.com", "port": 8080},
+        {"name": "a", "delay": 88, "server": "h1.node-test.net", "port": 443},
+        {"name": "b", "delay": 0, "server": "h2.node-test.net", "port": 443},
+        {"name": "c", "delay": None, "server": "h3.node-test.net", "port": 8080},
         {"name": "d", "server": "", "port": 443},
-        {"name": "e", "delay": 500, "server": "h4.example.com", "port": ""},
+        {"name": "e", "delay": 500, "server": "h4.node-test.net", "port": ""},
     ], 2)
     keys = bot.cn_dead_keys(r)
-    ok(keys == {("h2.example.com", 443), ("h3.example.com", 8080)}, "只挑出 2 个不可用", keys)
+    ok(keys == {("h2.node-test.net", 443), ("h3.node-test.net", 8080)}, "只挑出 2 个不可用", keys)
 
     print("\n[2] 合集路径")
+    # 2026-11-27 P1#9：这里曾用 *.example.com —— convert.is_placeholder_host()
+    # 把 .example.com/.example.net/.example.org 整族当机场公告占位条目丢弃，
+    # 于是 collect_nodes() 恒为 0，`remain = 2` 必然失败。换成普通域名。
     links = [
-        "vless://uuid1@h1.example.com:443?type=tcp#存活1",
-        "vless://uuid2@h2.example.com:443?type=tcp#死2",
-        "vless://uuid3@h3.example.com:8080?type=tcp#死3",
-        "vless://uuid4@h4.example.com:8443?type=tcp#无关4",
+        "vless://uuid1@h1.node-test.net:443?type=tcp#存活1",
+        "vless://uuid2@h2.node-test.net:443?type=tcp#死2",
+        "vless://uuid3@h3.node-test.net:8080?type=tcp#死3",
+        "vless://uuid4@h4.node-test.net:8443?type=tcp#无关4",
     ]
     await bot.add_nodes_to_collect(UID, links)
     before = await bot.store.list_temp(UID)
@@ -87,17 +90,17 @@ async def main():
     ok(res["removed"] == 2 and not res["reason"], "删除 2 条", res)
     ok(len(after) == 2, "剩 2 条", len(after))
     keep = {row["url"] for row in after}
-    ok(any("h1.example.com" in u for u in keep), "存活 h1 保留")
-    ok(any("h4.example.com" in u for u in keep), "端口不匹配的 h4 保留")
+    ok(any("h1.node-test.net" in u for u in keep), "存活 h1 保留")
+    ok(any("h4.node-test.net" in u for u in keep), "端口不匹配的 h4 保留")
     ok(res["remain"] == 2, "remain = 2", res["remain"])
 
     print("\n[3] 普通订阅路径")
     sub = await bot.store.add_sub(UID, "普通订阅", "")
     nodes = [
-        {"name": "n1", "type": "vless", "server": "h1.example.com", "port": 443, "uuid": "u1"},
-        {"name": "n2", "type": "vless", "server": "h2.example.com", "port": 443, "uuid": "u2"},
-        {"name": "n3", "type": "vless", "server": "h3.example.com", "port": 8080, "uuid": "u3"},
-        {"name": "n4", "type": "vless", "server": "h4.example.com", "port": 8443, "uuid": "u4"},
+        {"name": "n1", "type": "vless", "server": "h1.node-test.net", "port": 443, "uuid": "u1"},
+        {"name": "n2", "type": "vless", "server": "h2.node-test.net", "port": 443, "uuid": "u2"},
+        {"name": "n3", "type": "vless", "server": "h3.node-test.net", "port": 8080, "uuid": "u3"},
+        {"name": "n4", "type": "vless", "server": "h4.node-test.net", "port": 8443, "uuid": "u4"},
     ]
     await bot.store.update_sub(UID, int(sub["id"]), nodes_json=json.dumps(nodes))
     await bot._cn_save(UID, int(sub["id"]), r)
@@ -120,17 +123,20 @@ async def main():
     none = await bot.clean_cn_dead(UID, 777)
     ok("先复测" in none["reason"], "无结果 → 先复测", none)
     await bot._cn_save(UID, 778, rec([
-        {"name": "ok", "delay": 50, "server": "h1.example.com", "port": 443}], 1))
+        {"name": "ok", "delay": 50, "server": "h1.node-test.net", "port": 443}], 1))
     allalive = await bot.clean_cn_dead(UID, 778)
     ok("没有不可用" in allalive["reason"], "全存活 → 无需删除", allalive)
 
     print("\n[5] 按钮与回调接线（源码级）")
     src = open(getattr(bot, "__file__"), encoding="utf-8").read()
-    ok('callback_data=f"cndeletask:{sub_id}"' in src, "报告页/面板有删除按钮")
-    ok('data.startswith("cndeletask:")' in src, "确认回调已注册")
-    ok('data.startswith("cndelete:")' in src, "执行回调已注册")
+    # 2026-11-27 P1#9：原断言要求「报告页有 cndeletask 删除按钮」，
+    # 但 2026-10-30 已按需求关掉整个中国侧入口（cn_buttons 恒空）。
+    # 契约改为：入口保持关闭 + 历史消息里的旧按钮仍然点得动（回调不能死）。
+    ok("data.startswith(\"cndeletask:\")" in src, "确认回调已注册（历史按钮不哑）")
+    ok("data.startswith(\"cndelete:\")" in src, "执行回调已注册")
     ok('callback_data=f"cndelete:{sub_id}"' in src, "确认按钮指向 cndelete")
     ok("async def cn_show" in src and "async def cn_buttons" in src, "入口函数仍在")
+    ok("2026-10-30" in src and "彻底移除中国侧行" in src, "入口关闭决定仍写在注释里（防误开）")
 
     print(f"\n结果: {PASS} passed, {FAIL} failed")
     return FAIL == 0

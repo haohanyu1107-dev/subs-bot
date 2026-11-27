@@ -7,6 +7,9 @@ from pathlib import Path
 stub = types.ModuleType("convert")
 stub.dedup_names = lambda n: n
 stub.sanitize_nodes = lambda n: n
+# 2026-11-27 P1#9：probe_ext 依赖它剔除 SS2022 密钥不合法的节点，
+# 缺了会 ImportError，整个测试文件失效。
+stub.ss2022_key_error = lambda node: ""
 sys.modules["convert"] = stub
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))

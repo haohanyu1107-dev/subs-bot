@@ -13,6 +13,10 @@ from pathlib import Path
 stub = types.ModuleType("convert")
 stub.dedup_names = lambda nodes: nodes
 stub.sanitize_nodes = lambda nodes: nodes
+# 2026-11-27 P1#9：probe_ext 探测前会调用 ss2022_key_error 剔除密钥不合法的
+# SS2022 节点（mihomo 会因此拒载整份探测配置）。stub 必须一并提供，
+# 否则 import probe_ext 直接 ImportError，整个测试文件失效。
+stub.ss2022_key_error = lambda node: ""
 sys.modules["convert"] = stub
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
