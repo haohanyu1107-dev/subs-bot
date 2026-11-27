@@ -6356,7 +6356,7 @@ async def http_agg(request: web.Request) -> web.Response:
     raw_kind = request.match_info.get("kind", "")
     kind = normalize_format(detect_target_format(request.headers.get("User-Agent", ""), raw_kind))
     cache_key = (user_id, kind)
-    warm_request = request.headers.get("X-Aggregate-Warm", "") == "1"
+    warm_request = bool(os.environ.get("AGG_WARM_TOKEN", "")) and request.headers.get("X-Aggregate-Warm", "") == os.environ.get("AGG_WARM_TOKEN")
     cached = _AGG_CACHE.get(cache_key)
     now = time.time()
     if cached and not warm_request:
@@ -6418,7 +6418,7 @@ async def _refresh_agg_cache(user_id: int, kind: str) -> None:
         url = f"http://127.0.0.1:{HTTP_PORT}/agg/{await store.get_or_create_agg_token(user_id)}/{quote(kind, safe='')}"
         timeout = aiohttp.ClientTimeout(total=180)
         async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.get(url, headers={"X-Aggregate-Warm": "1"}) as resp:
+            async with session.get(url, headers={"X-Aggregate-Warm": os.environ.get("AGG_WARM_TOKEN", "1")}) as resp:
                 await resp.read()
                 if resp.status >= 400:
                     log.warning("聚合缓存预热失败: user=%s kind=%s status=%s", user_id, kind, resp.status)

@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import os
 import html
 import time
 from collections import deque
@@ -136,7 +137,11 @@ async def gate(user_id: int, request: web.Request, *, what: str = "订阅", page
     # /agg/{token}/{kind}，UA 是 "Python/3.13 aiohttp"，开了 UA 白名单就会被 403
     # （journal 里每小时一条「聚合缓存预热失败 status=403」，聚合缓存永远热不起来）。
     # 只认 loopback + 预热头，正常客户端伪造这两个条件没有收益（本机请求才有意义）。
-    if request.headers.get("X-Aggregate-Warm") == "1" and request.remote in ("127.0.0.1", "::1"):
+    # [2026-11-27 P0#1] 旧判定只看 loopback + 固定头，但 nginx proxy_pass 也是
+    # loopback 且不剥该头，公网请求可伪造放行。改为要求 .env 的 AGG_WARM_TOKEN。
+    _warm_token = os.environ.get("AGG_WARM_TOKEN", "")
+    if (_warm_token and request.headers.get("X-Aggregate-Warm") == _warm_token
+            and request.remote in ("127.0.0.1", "::1")):
         return None
 
     ua = request.headers.get("User-Agent", "")
@@ -161,9 +166,10 @@ async def gate(user_id: int, request: web.Request, *, what: str = "订阅", page
         elif ip != bound:
             reason = f"IP 绑定：本链接只允许 {bound} 访问"
 
+    # [2026-11-27 P0#2] 日志按 user 分桶：面板只显示本人 uid 的记录
     ACCESS_LOG.append({
         "ts": time.time(), "ip": ip, "ua": ua[:60], "path": path,
-        "ok": not reason, "reason": reason,
+        "ok": not reason, "reason": reason, "uid": user_id,
     })
     if reason:
         STATS["blocked"] += 1
@@ -181,8 +187,11 @@ async def set_mode(user_id: int, key: str, on: bool) -> None:
         await _set(user_id, BIND_KEY, "")
 
 
-def recent(n: int = 12) -> list[dict[str, Any]]:
-    return list(ACCESS_LOG)[-n:][::-1]
+def recent(n: int = 12, uid: int | None = None) -> list[dict[str, Any]]:
+    rows = list(ACCESS_LOG)
+    if uid is not None:
+        rows = [r for r in rows if r.get("uid") == uid]
+    return rows[-n:][::-1]
 
 
 def reset_log() -> None:
@@ -233,7 +242,7 @@ async def panel(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
 
 
 async def log_panel(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
-    rows = recent(12)
+    rows = recent(12, uid=user_id)
     if not rows:
         body = "<i>还没有访问记录。</i>"
     else:
