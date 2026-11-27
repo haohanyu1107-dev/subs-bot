@@ -1,13 +1,14 @@
 from __future__ import annotations
 import asyncio
 import base64
+import hashlib
 import html
 import json
 import logging
 import os
 import re
 import time
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from datetime import datetime
 from typing import Any
 from urllib.parse import quote, quote_plus, urlparse
@@ -123,6 +124,70 @@ _AGG_CACHE: dict[tuple[int, str], tuple[float, str, str, dict[str, str]]] = {}
 _AGG_REFRESHING: set[tuple[int, str]] = set()
 _AGG_CACHE_TTL = 5 * 60
 _AGG_CACHE_STALE = 30 * 60
+
+# ── 单订阅渲染缓存 + ETag 协商 + 全局连接池（2026-11-27）──────────────────
+# 背景：/sub/{token}/{kind} 是客户端每次「更新订阅」必打的入口，原实现每次都
+# 走 4~6 次 SQLite 查询 + Sub-Store 临时注册/渲染/删除 + 两轮规则注入；
+# 多设备并发刷新时 CPU 与 fd 双高。这里加两层：
+#   ① 渲染结果微缓存 + ETag：客户端带 If-None-Match 命中时直接 304，正文都不传；
+#   ② 全局 aiohttp 会话复用连接池，省掉每次 TCP/TLS 握手。
+# 失效策略：写操作（刷新/改规则/去广告/分流/anytls）后整表清空 —— 条目量级
+# 只有「订阅数 × 格式数」，整表清空比重建索引更省事、也不会漏删。
+# 注意：缓存命中发生在 store.get_sub_by_token() 与授权/防盗用校验**之后**，
+# 因此删订阅、收回授权、被限流时仍然即时生效，不会命中旧内容。
+_SUB_CACHE: dict[tuple[str, str], tuple[float, str, str, dict[str, str], str]] = {}
+_SUB_CACHE_TTL = 180      # 秒；0 = 关闭缓存（回退旧行为）
+_SUB_CACHE_MAX = 512      # 条目上限，超出淘汰最旧一条
+
+
+def invalidate_sub_cache(reason: str = "") -> None:
+    """清空单订阅渲染缓存；写操作后调用，保证下次拉取重建。"""
+    if _SUB_CACHE:
+        _SUB_CACHE.clear()
+        if reason:
+            log.debug("sub-cache invalidated: %s", reason)
+
+
+def _etag_of(body: str) -> str:
+    """正文指纹做 ETag；同内容必得同值，内容变则必变。"""
+    return '"' + hashlib.md5(body.encode("utf-8", "replace")).hexdigest() + '"'
+
+
+_HTTP_SESSION: aiohttp.ClientSession | None = None
+_HTTP_SESSION_LOCK: asyncio.Lock | None = None
+_HTTP_TIMEOUT = aiohttp.ClientTimeout(total=30)
+
+
+async def shared_http() -> aiohttp.ClientSession:
+    """全局复用的 aiohttp 会话（keep-alive 连接池）。"""
+    global _HTTP_SESSION, _HTTP_SESSION_LOCK
+    if _HTTP_SESSION is not None and not _HTTP_SESSION.closed:
+        return _HTTP_SESSION
+    if _HTTP_SESSION_LOCK is None:
+        _HTTP_SESSION_LOCK = asyncio.Lock()
+    async with _HTTP_SESSION_LOCK:
+        if _HTTP_SESSION is None or _HTTP_SESSION.closed:
+            _HTTP_SESSION = aiohttp.ClientSession(
+                connector=aiohttp.TCPConnector(limit=100, ttl_dns_cache=300),
+                timeout=_HTTP_TIMEOUT,
+            )
+        return _HTTP_SESSION
+
+
+async def close_shared_http() -> None:
+    """进程退出时关闭连接池（在 finally 里调用，避免 unclosed session 告警）。"""
+    global _HTTP_SESSION
+    sess, _HTTP_SESSION = _HTTP_SESSION, None
+    if sess is not None and not sess.closed:
+        with suppress(Exception):
+            await sess.close()
+
+
+@asynccontextmanager
+async def shared_session_ctx():
+    """`async with shared_session_ctx() as sess:` —— 复用池化会话，不负责关闭。"""
+    yield await shared_http()
+
 # 2026-10-25：原来只预热 clash/singbox/base64，其余 7 种首次访问回 202
 # （客户端把 "warming up" 当配置导入 → 0 节点）。现在 http_agg 改为同步构建，
 # 预热只为「客户端导入时不排队」，所以把全部可渲染格式都列上。
@@ -1177,6 +1242,7 @@ async def refresh_sub(user_id: int, sub: dict[str, Any], rename: bool = False, *
         fields["last_ok_at"] = int(time.time())
         fields["err_kind"] = None
     updated = await store.update_sub(user_id, int(sub["id"]), **fields)
+    invalidate_sub_cache("refresh")
     return updated or sub
 async def add_verified_subscription(user_id: int, name: str, url: str, *, name_locked: bool = False) -> tuple[dict[str, Any] | None, str | None]:
     result = await fetch_subscription(url)
@@ -1537,6 +1603,7 @@ async def cmd_ad(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         )
         return
     await store.set_feature_setting(user_id, "adblock", mode)
+    invalidate_sub_cache("adblock")
     if mode == "off":
         msg = "\U0001F6AB <b>去广告已关闭</b>"
     else:
@@ -1580,6 +1647,7 @@ async def cmd_anytls(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         )
         return
     await store.set_feature_setting(user_id, "anytls", mode)
+    invalidate_sub_cache("anytls")
     if mode == "hide":
         msg = (
             "🧬 <b>已隐藏 anytls 节点</b>\n\n"
@@ -1689,6 +1757,8 @@ async def cmd_nf(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     # 聚合缓存失效：下一次 /agg 拉取即按新规则重建
     for key in [k for k in list(_AGG_CACHE.keys()) if k[0] == user_id]:
         _AGG_CACHE.pop(key, None)
+    # 单订阅渲染缓存同步失效（否则规则变了还回旧正文）
+    invalidate_sub_cache("rule")
     rules_now = await store.list_subscription_rules(user_id, sub_id)
     now_desc = (
         "、".join(f"{r['action']}:{r['value']}" for r in rules_now[:8]) if rules_now else "（无）"
@@ -1729,6 +1799,7 @@ async def cmd_route(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         )
         return
     await store.set_feature_setting(user_id, "routing", mode)
+    invalidate_sub_cache("routing")
     if mode == "off":
         msg = "\U0001F6A6 <b>分流规则已关闭</b>\n\n<i>已有配置会在下次更新时移除分流规则</i>"
     else:
@@ -5553,6 +5624,7 @@ async def _on_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         mode = parts[2] if len(parts) > 2 else "lite"
         mode = mode if mode in ("lite", "full") else "off"
         await store.set_feature_setting(user_id, "adblock", mode)
+        invalidate_sub_cache("adblock")
         if mode == "off":
             label, nxt = "🛡 一键开启去广告（精简版）", "lite"
         else:
@@ -5576,6 +5648,7 @@ async def _on_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         mode = parts[2] if len(parts) > 2 else "keep"
         mode = "hide" if mode == "hide" else "keep"
         await store.set_feature_setting(user_id, "anytls", mode)
+        invalidate_sub_cache("anytls")
         nxt = "keep" if mode == "hide" else "hide"
         label = "🔬 保留 anytls（恢复默认）" if mode == "hide" else "🧬 隐藏 anytls（兼容旧内核）"
         kb = InlineKeyboardMarkup([[
@@ -5597,6 +5670,7 @@ async def _on_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         mode = parts[2] if len(parts) > 2 else "on"
         mode = "on" if mode == "on" else "off"
         await store.set_feature_setting(user_id, "routing", mode)
+        invalidate_sub_cache("routing")
         nxt = "off" if mode == "on" else "on"
         label = "🔴 关闭分流规则" if mode == "on" else "🟢 一键开启分流规则"
         kb = InlineKeyboardMarkup([[
@@ -6027,12 +6101,13 @@ async def render_via_engine(nodes: list[dict[str, Any]], kind: str, self_url: st
     url = SUBSTORE_ENGINE_URL
     timeout = aiohttp.ClientTimeout(total=SUBSTORE_ENGINE_TIMEOUT)
     try:
-        async with aiohttp.ClientSession(timeout=timeout) as sess:
+        async with shared_session_ctx() as sess:
             # 1) 注册临时 local sub（node 端 convertViaSource 同款契约）
             async with sess.post(
                 f"{url}/api/subs",
                 json={"name": tmp, "source": "local", "content": uris},
                 headers={"user-agent": _ENGINE_UA},
+                timeout=timeout,
             ) as resp:
                 if resp.status not in (200, 201):
                     log.info("engine: create %s -> %s, fallback local", tmp, resp.status)
@@ -6044,6 +6119,7 @@ async def render_via_engine(nodes: list[dict[str, Any]], kind: str, self_url: st
                 async with sess.get(
                     f"{url}/download/{quote(tmp, safe='')}/{quote(target, safe='')}",
                     headers={"user-agent": _ENGINE_UA},
+                    timeout=timeout,
                 ) as resp:
                     if resp.status != 200:
                         log.info("engine: download %s/%s -> %s, fallback local", tmp, target, resp.status)
@@ -6057,6 +6133,7 @@ async def render_via_engine(nodes: list[dict[str, Any]], kind: str, self_url: st
                     async with sess.delete(
                         f"{url}/api/sub/{quote(tmp, safe='')}",
                         headers={"user-agent": _ENGINE_UA},
+                        timeout=timeout,
                     ) as dresp:
                         if dresp.status not in (200, 204, 404):
                             log.warning("engine: cleanup %s -> %s", tmp, dresp.status)
@@ -6209,6 +6286,21 @@ async def http_sub(request: web.Request) -> web.Response:
     _blocked = await guardx.gate(user_id, request, what="订阅")
     if _blocked is not None:
         return _blocked
+    # 鉴权/防盗用通过后才读缓存：删订阅、收回授权、被限流都不会命中旧内容。
+    cache_key = (token, kind)
+    etag_in = (request.headers.get("If-None-Match") or "").strip()
+    if _SUB_CACHE_TTL > 0:
+        _hit = _SUB_CACHE.get(cache_key)
+        if _hit is not None and time.time() - _hit[0] <= _SUB_CACHE_TTL:
+            _ts, _body, _ctype, _hdrs, _etag = _hit
+            _h = dict(_hdrs)
+            _h["ETag"] = _etag
+            if etag_in and etag_in == _etag:
+                # 协商命中：正文不回传，客户端直接用本地缓存
+                _h["X-Sub-Cache"] = "304"
+                return web.Response(status=304, headers=_h)
+            _h["X-Sub-Cache"] = "hit"
+            return web.Response(text=_body, content_type=_ctype, headers=_h)
     maps = {m["node_name"]: m["remark"] for m in await store.list_path_maps(user_id)}
     if is_collect_sub(sub):
         nodes = await collect_nodes(user_id)
@@ -6230,6 +6322,15 @@ async def http_sub(request: web.Request) -> web.Response:
     )
     headers = sub_meta_headers(sub, kind)
     headers["X-Node-Count"] = str(len(_capped(nodes)))
+    headers["ETag"] = _etag_of(body)
+    headers["X-Sub-Cache"] = "miss"
+    if _SUB_CACHE_TTL > 0:
+        if len(_SUB_CACHE) >= _SUB_CACHE_MAX:
+            _oldest = min(_SUB_CACHE, key=lambda k: _SUB_CACHE[k][0])
+            _SUB_CACHE.pop(_oldest, None)
+        _SUB_CACHE[cache_key] = (
+            time.time(), body, content_type, dict(headers), headers["ETag"]
+        )
     return web.Response(
         text=body,
         content_type=content_type,
@@ -7475,6 +7576,8 @@ async def amain() -> None:
             await app.stop()
         with suppress(Exception):
             await app.shutdown()
+        with suppress(Exception):
+            await close_shared_http()
         with suppress(Exception):
             await runner.cleanup()
 if __name__ == "__main__":

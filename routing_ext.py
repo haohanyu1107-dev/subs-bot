@@ -24,6 +24,10 @@ import os
 import re
 from typing import Any
 
+# 2026-10-25：YAML 走 convert 的 libyaml 加速版（纯 Python 处理 460KB
+# 配置要 1.8s，C 实现 0.27s）。无 libyaml 时自动回退，不影响功能。
+from convert import yaml_dump, yaml_load  # noqa: E402
+
 # ── 规则源 ──
 VPS_BASE = "https://raw.githubusercontent.com/VPSDance/ai-proxy-rules/main/rules"
 # Egern 原生规则集（blackmatrix7 的自动转换，每日 UTC 0:30 更新）
@@ -32,17 +36,58 @@ BM7_BASE = "https://raw.githubusercontent.com/blackmatrix7/ios_rule_script/maste
 META_BASE = "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo"
 # sing-box 的 .json 在 sing 分支（meta 分支只有 .yaml）
 SING_BASE = "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo"
+GEOSITE = "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite"
 
 # 本机规则集代理（国内客户端可直连，避免 GitHub 超时）。
 # 由 nginx 的 /rules/ 路由提供，指向 Node 版 bot 的规则集缓存服务。
-# 留空则直连上游。
-ROUTE_PROXY = os.environ.get("ROUTE_PROXY", "https://example.com").rstrip("/")
+#
+# 2026-10-25 修复：以前默认值是 "https://example.com" 占位符 ——
+# 一旦 .env 丢失或变量名写错，生成的配置里所有规则集 URL 会静默指向
+# example.com（返回 404 HTML），客户端拉不到规则 → 分流全部失效，
+# 而表面上配置能导入、能连，极难排查。
+# 现在改为：**必须显式配置**，未配置或仍是占位符时直接走上游 GitHub 地址
+# （能通就行，不通也至少是真实规则地址而不是 example.com）。
+_PLACEHOLDER_HOSTS = {"example.com", "example.org", "localhost", "127.0.0.1:1"}
+_route_proxy_raw = (os.environ.get("ROUTE_PROXY") or "").strip().rstrip("/")
+
+
+def _is_placeholder(url: str) -> bool:
+    """判断是不是占位符/明显无效的地址。"""
+    if not url:
+        return True
+    try:
+        from urllib.parse import urlparse
+        host = (urlparse(url).hostname or "").lower()
+    except Exception:  # noqa: BLE001
+        return True
+    return (not host) or host in _PLACEHOLDER_HOSTS or host.endswith(".example.com")
+
+
+ROUTE_PROXY = "" if _is_placeholder(_route_proxy_raw) else _route_proxy_raw
+if _route_proxy_raw and not ROUTE_PROXY:
+    import logging as _logging
+    _logging.getLogger("subs-bot").warning(
+        "ROUTE_PROXY=%r 是占位符/无效地址，已忽略并改为直连上游 GitHub。"
+        " 如需走本机代理，请配置真实域名（例: ROUTE_PROXY=https://your.domain）",
+        _route_proxy_raw,
+    )
+
+# 2026-10-25：扩充的流媒体/游戏/大厂分流组（全部引用社区现成规则集，见 route_groups_ext.py）
+from route_groups_ext import BM7, LONE, NEW_ROUTE_GROUPS  # noqa: E402
 
 # 策略组名（必须与注入的 proxy-groups 名称逐字一致，否则内核报 proxy not found 拒绝加载）
 RG_AI = "🤖 AI 服务"
 RG_MEDIA = "🌍 国外媒体"
 RG_TG = "📲 Telegram"
-ROUTE_GROUP_NAMES = [RG_AI, RG_MEDIA, RG_TG]
+# 新增组用到的全部策略组名（去重保序）
+_NEW_POLICIES = []
+for _g in NEW_ROUTE_GROUPS.values():
+    if _g["policy"] not in _NEW_POLICIES:
+        _NEW_POLICIES.append(_g["policy"])
+ROUTE_GROUP_NAMES = []
+for _p in [RG_AI, RG_MEDIA, RG_TG] + _NEW_POLICIES:
+    if _p not in ROUTE_GROUP_NAMES:
+        ROUTE_GROUP_NAMES.append(_p)
 
 # ── 策略组三层结构用的地区表 ──
 # 地区中文名（用于「🇭🇰 香港节点」这种组名）
@@ -158,10 +203,18 @@ def build_region_groups(names: list) -> list:
     return out[:REGION_GROUP_MAX]
 
 # 注入顺序 = 规则优先级（Clash 与 sing-box 均按顺序匹配）
+# 2026-10-25 扩充：新增 12 个细分类目（流媒体/游戏/大厂），
+# 全部放在 media 之前 —— 否则会被「国外媒体」兜底先抓走，细分组形同虚设。
 # cn-ai 放最前：中国 AI 服务直连，不被「AI 服务」误抓；
 # ai 在 media 之前：AI 域名优先归到 AI 组；
 # cn 在 media 之前：国内站点直连，不被「国外媒体」误抓。
-ROUTE_ORDER = ["private", "cn-ai", "ai", "cn", "media", "telegram"]
+ROUTE_ORDER = [
+    "private", "cn-ai", "ai",
+    # 细分（必须在 media 之前）
+    "netflix", "youtube", "disney", "spotify", "bilibili",
+    "steam", "epic", "microsoft", "apple", "paypal", "tiktok", "openai",
+    "cn", "media", "telegram",
+]
 
 #   upstream: 上游文件名（按格式）
 #   policy:   命中后投向哪个出口
@@ -213,6 +266,140 @@ ROUTE_GROUPS: dict[str, dict[str, Any]] = {
                      "qx": "https://raw.githubusercontent.com/blackmatrix7/ios_rule_script/master/rule/QuantumultX/Telegram/Telegram.list",
                      "egern": f"{EGERN_BASE}/Telegram/Telegram.yaml"},
     },
+    # ── 2026-10-25 扩充：流媒体 / 游戏 / 大厂（全部引用社区现成规则集）──
+    "netflix": {
+        "label": "🎥 Netflix", "policy": "🎥 Netflix", "behavior": "domain",
+        "upstream": {
+            "clash": f"{BM7}/Clash/Netflix/Netflix.yaml",
+            "singbox": f"{GEOSITE}/netflix.json",
+            "surge": f"{BM7}/Surge/Netflix/Netflix.list",
+            "loon": f"{BM7}/Loon/Netflix/Netflix.list",
+            "qx": f"{BM7}/QuantumultX/Netflix/Netflix.list",
+            "egern": f"{LONE}/Netflix.yaml",
+        },
+    },
+    "youtube": {
+        "label": "📹 YouTube", "policy": "📹 YouTube", "behavior": "domain",
+        "upstream": {
+            "clash": f"{BM7}/Clash/YouTube/YouTube.yaml",
+            "singbox": f"{GEOSITE}/youtube.json",
+            "surge": f"{BM7}/Surge/YouTube/YouTube.list",
+            "loon": f"{BM7}/Loon/YouTube/YouTube.list",
+            "qx": f"{BM7}/QuantumultX/YouTube/YouTube.list",
+            "egern": f"{LONE}/YouTube.yaml",
+        },
+    },
+    "disney": {
+        "label": "🏰 Disney+", "policy": "🏰 Disney+", "behavior": "domain",
+        "upstream": {
+            "clash": f"{BM7}/Clash/Disney/Disney.yaml",
+            "singbox": f"{GEOSITE}/disney.json",
+            "surge": f"{BM7}/Surge/Disney/Disney.list",
+            "loon": f"{BM7}/Loon/Disney/Disney.list",
+            "qx": f"{BM7}/QuantumultX/Disney/Disney.list",
+            "egern": f"{LONE}/Disney.yaml",
+        },
+    },
+    "spotify": {
+        "label": "🎵 Spotify", "policy": "🎵 Spotify", "behavior": "domain",
+        "upstream": {
+            "clash": f"{BM7}/Clash/Spotify/Spotify.yaml",
+            "singbox": f"{GEOSITE}/spotify.json",
+            "surge": f"{BM7}/Surge/Spotify/Spotify.list",
+            "loon": f"{BM7}/Loon/Spotify/Spotify.list",
+            "qx": f"{BM7}/QuantumultX/Spotify/Spotify.list",
+            "egern": f"{LONE}/Spotify.yaml",
+        },
+    },
+    "bilibili": {
+        "label": "📺 哔哩哔哩", "policy": "📺 哔哩哔哩", "behavior": "domain",
+        "upstream": {
+            "clash": f"{BM7}/Clash/BiliBili/BiliBili.yaml",
+            "singbox": f"{GEOSITE}/bilibili.json",
+            "surge": f"{BM7}/Surge/BiliBili/BiliBili.list",
+            "loon": f"{BM7}/Loon/BiliBili/BiliBili.list",
+            "qx": f"{BM7}/QuantumultX/BiliBili/BiliBili.list",
+            "egern": f"{LONE}/Bilibili.yaml",
+        },
+    },
+    "steam": {
+        "label": "🎮 Steam", "policy": "🎮 游戏平台", "behavior": "domain",
+        "upstream": {
+            "clash": f"{BM7}/Clash/Steam/Steam.yaml",
+            "singbox": f"{GEOSITE}/steam.json",
+            "surge": f"{BM7}/Surge/Steam/Steam.list",
+            "loon": f"{BM7}/Loon/Steam/Steam.list",
+            "qx": f"{BM7}/QuantumultX/Steam/Steam.list",
+            "egern": f"{LONE}/Steam.yaml",
+        },
+    },
+    "epic": {
+        "label": "🎮 Epic", "policy": "🎮 游戏平台", "behavior": "domain",
+        "upstream": {
+            "clash": f"{BM7}/Clash/Epic/Epic.yaml",
+            "singbox": f"{GEOSITE}/epicgames.json",
+            "surge": f"{BM7}/Surge/Epic/Epic.list",
+            "loon": f"{BM7}/Loon/Epic/Epic.list",
+            "qx": f"{BM7}/QuantumultX/Epic/Epic.list",
+            "egern": f"{LONE}/Epic.yaml",
+        },
+    },
+    "microsoft": {
+        "label": "Ⓜ️ 微软服务", "policy": "Ⓜ️ 微软服务", "behavior": "domain",
+        "upstream": {
+            "clash": f"{BM7}/Clash/Microsoft/Microsoft.yaml",
+            "singbox": f"{GEOSITE}/microsoft.json",
+            "surge": f"{BM7}/Surge/Microsoft/Microsoft.list",
+            "loon": f"{BM7}/Loon/Microsoft/Microsoft.list",
+            "qx": f"{BM7}/QuantumultX/Microsoft/Microsoft.list",
+            "egern": f"{LONE}/Microsoft.yaml",
+        },
+    },
+    "apple": {
+        "label": "🍎 苹果服务", "policy": "🍎 苹果服务", "behavior": "domain",
+        "upstream": {
+            "clash": f"{BM7}/Clash/Apple/Apple.yaml",
+            "singbox": f"{GEOSITE}/apple.json",
+            "surge": f"{BM7}/Surge/Apple/Apple.list",
+            "loon": f"{BM7}/Loon/Apple/Apple.list",
+            "qx": f"{BM7}/QuantumultX/Apple/Apple.list",
+            "egern": f"{LONE}/Apple.yaml",
+        },
+    },
+    "paypal": {
+        "label": "💳 PayPal", "policy": "💳 PayPal", "behavior": "domain",
+        "upstream": {
+            "clash": f"{BM7}/Clash/PayPal/PayPal.yaml",
+            "singbox": f"{GEOSITE}/paypal.json",
+            "surge": f"{BM7}/Surge/PayPal/PayPal.list",
+            "loon": f"{BM7}/Loon/PayPal/PayPal.list",
+            "qx": f"{BM7}/QuantumultX/PayPal/PayPal.list",
+            "egern": f"{LONE}/PayPal.yaml",
+        },
+    },
+    "tiktok": {
+        "label": "🎬 TikTok", "policy": "🎬 TikTok", "behavior": "domain",
+        "upstream": {
+            "clash": f"{BM7}/Clash/TikTok/TikTok.yaml",
+            "singbox": f"{GEOSITE}/tiktok.json",
+            "surge": f"{BM7}/Surge/TikTok/TikTok.list",
+            "loon": f"{BM7}/Loon/TikTok/TikTok.list",
+            "qx": f"{BM7}/QuantumultX/TikTok/TikTok.list",
+            "egern": f"{LONE}/TikTok.yaml",
+        },
+    },
+    "openai": {
+        "label": "🤖 OpenAI", "policy": "🤖 AI 服务", "behavior": "domain",
+        "upstream": {
+            "clash": f"{BM7}/Clash/OpenAI/OpenAI.yaml",
+            "singbox": f"{GEOSITE}/openai.json",
+            "surge": f"{BM7}/Surge/OpenAI/OpenAI.list",
+            "loon": f"{BM7}/Loon/OpenAI/OpenAI.list",
+            "qx": f"{BM7}/QuantumultX/OpenAI/OpenAI.list",
+            "egern": f"{LONE}/OpenAI.yaml",
+        },
+    },
+
 }
 
 # /rules/ 代理文件名（同时充当白名单键）
@@ -224,6 +411,16 @@ ROUTE_PROXY_FILES = {
     "media": {"clash": "route-media.yaml", "singbox": "route-media.json", "legacy": "route-media.list", "egern": "route-media.yaml"},
     "telegram": {"clash": "route-telegram.yaml", "singbox": "route-telegram.json", "legacy": "route-telegram.list", "egern": "route-telegram.yaml"},
 }
+
+# 2026-10-25：新增的 12 个细分类目自动登记本机代理文件名
+# （命名规则与旧组一致：route-<key>.{yaml,json,list}，由 node 端 /rules/ 服务提供）
+for _k in NEW_ROUTE_GROUPS:
+    ROUTE_PROXY_FILES.setdefault(_k, {
+        "clash": f"route-{_k}.yaml",
+        "singbox": f"route-{_k}.json",
+        "legacy": f"route-{_k}.list",
+        "egern": f"route-{_k}.yaml",
+    })
 
 # Surfboard 与 Surge 同语法（[Rule] / RULE-SET），此前漏登记导致它拿不到分流规则
 ROUTE_KINDS = {"clash", "surge", "qx", "singbox", "loon", "egern", "surfboard"}
@@ -264,7 +461,7 @@ def _host_of(url: str) -> str:
 def _inject_clash(body: str) -> str:
     try:
         import yaml
-        data = yaml.safe_load(body)
+        data = yaml_load(body)
     except Exception:  # noqa: BLE001
         return body
     if not isinstance(data, dict) or "proxies" not in data:
@@ -370,7 +567,9 @@ def _inject_clash(body: str) -> str:
             ordered[k] = data.pop(k)
     ordered.update(data)
     try:
-        return yaml.safe_dump(ordered, allow_unicode=True, sort_keys=False)
+        # 2026-10-25：hardened dump，防止 proxies 里 Reality short-id 被当 float
+        from convert import yaml_dump_hardened
+        return yaml_dump_hardened(ordered)
     except Exception:  # noqa: BLE001
         return body
 
@@ -545,6 +744,11 @@ def _inject_legacy(body: str, kind: str) -> str:
         lines.append(f"RULE-SET,{url},{g['policy']}")
     if not lines:
         return body
+    # 去重：若同一规则行已存在，跳过 —— 保证多次注入幂等（原先会重复堆叠）。
+    existing = set(body.splitlines())
+    lines = [ln for ln in lines if ln not in existing]
+    if not lines:
+        return body
     block = "\n".join(lines)
     if re.search(r"^\[Rule\]\s*$", body, re.M):
         return re.sub(r"^(\[Rule\]\s*\n)", lambda m: m.group(1) + block + "\n", body, count=1, flags=re.M)
@@ -566,7 +770,7 @@ def _inject_egern(body: str, host: str) -> str:
     """
     try:
         import yaml
-        data = yaml.safe_load(body)
+        data = yaml_load(body)
     except Exception:  # noqa: BLE001
         return body
     if not isinstance(data, dict):
@@ -617,6 +821,15 @@ def _inject_egern(body: str, host: str) -> str:
     rules = data.get("rules")
     if not isinstance(rules, list):
         rules = []
+    # 去重：过滤掉已存在的等价规则（保证多次注入幂等，原先会重复堆叠）。
+    def _sig(r):
+        try:
+            return json.dumps(r, ensure_ascii=False, sort_keys=True)
+        except Exception:  # noqa: BLE001
+            return str(r)
+
+    _have = {_sig(r) for r in rules if isinstance(r, dict)}
+    injected = [r for r in injected if _sig(r) not in _have]
     data["rules"] = injected + rules
 
     # 3) CN 兜底（Egern 官方示例用大写 CN）
@@ -624,7 +837,7 @@ def _inject_egern(body: str, host: str) -> str:
         data["rules"].append({"geoip": {"match": "CN"}, "policy": "DIRECT"})
 
     try:
-        return yaml.safe_dump(data, allow_unicode=True, sort_keys=False)
+        return yaml_dump(data)
     except Exception:  # noqa: BLE001
         return body
 

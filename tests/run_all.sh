@@ -21,7 +21,7 @@ export BOT_TOKEN=TEST:NO-SEND ALLOWED_USER_IDS=8599860611
 export SUBSTORE_URL=http://127.0.0.1:18990
 for t in test_adblock.py test_auth_py.py test_autopurge.py test_auto_refresh.py \
          test_collect_dedup_refresh.py test_collect_probe.py test_dedup_names.py \
-         test_json_meta.py test_layer3.py test_panel_cleanup.py test_refresh_guard.py \
+         test_json_meta.py test_layer3.py test_panel_cleanup.py test_refresh_guard.py test_sub_cache.py \
          test_repair.py test_routing2.py test_routing_py.py test_short_direct.py \
          test_short_e2e.py test_restore_metadata.py test_conversion_paths.py verify_ad_default.py verify_auth_e2e.py \
          verify_collect_dedup.py verify_default.py verify_route_btn.py; do

@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import secrets
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from typing import Any, AsyncIterator
 
 import aiosqlite
@@ -63,7 +64,12 @@ CREATE TABLE IF NOT EXISTS deleted_subs (
     nodes_json TEXT NOT NULL DEFAULT '[]',
     last_error TEXT,
     created_at INTEGER NOT NULL,
-    deleted_at INTEGER NOT NULL
+    deleted_at INTEGER NOT NULL,
+    name_locked INTEGER NOT NULL DEFAULT 0,
+    hints_json TEXT,
+    manual_total REAL,
+    manual_used REAL,
+    manual_expire INTEGER
 );
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
@@ -134,38 +140,91 @@ CREATE TABLE IF NOT EXISTS auth_users (
 # columns needed for list rendering; excludes the potentially huge nodes_json
 _SUB_COLS_NO_NODES = (
     "id,user_id,name,url,token,expire_at,traffic_used,traffic_total,last_error,"
-    "name_locked,hints_json,manual_total,manual_used,manual_expire,created_at,updated_at"
+    "name_locked,hints_json,manual_total,manual_used,manual_expire,created_at,updated_at,"
+    "fail_streak,last_ok_at,err_kind"
 )
 
 
 class Store:
     def __init__(self, path: str | None = None) -> None:
         self.path = str(path or DB_PATH)
+        self._ready = False
+        self._init_lock = asyncio.Lock()
+
+    async def init(self) -> None:
+        """一次性建表 + 迁移 + 设持久化 pragma。
+
+        2026-10-25 性能修复：以前这些 DDL 写在 connection() 里，导致**每次**
+        DB 调用都要跑一遍 executescript(SCHEMA) + 12 条注定失败的 ALTER 尝试
+        再 commit（实测 list_subs 5.49ms/次、get_feature_setting 3.94ms/次）。
+        现在只在本进程第一次连库时跑一次，后续连接只开/关。
+
+        WAL：读写不互斥，后台自动刷新与用户请求并发时少掉 "database is locked"。
+        journal_mode 是写进库文件的持久属性，设一次即生效；synchronous=NORMAL
+        在 WAL 下是安全且推荐的值。
+        """
+        if self._ready:
+            return
+        async with self._init_lock:
+            if self._ready:
+                return
+            db = await aiosqlite.connect(self.path)
+            try:
+                with suppress(Exception):
+                    await db.execute("PRAGMA journal_mode=WAL")
+                with suppress(Exception):
+                    # 2026-10-28：WAL 只是读写不互斥，两个写事务撞上时原来直接抛
+                    # "database is locked"（默认 busy_timeout=0，不等）。后台自动刷新
+                    # 与用户操作并发就会偶发失败，给 5 秒等待窗口即可自愈。
+                    await db.execute("PRAGMA busy_timeout=5000")
+                with suppress(Exception):
+                    await db.execute("PRAGMA synchronous=NORMAL")
+                await db.executescript(SCHEMA)
+                # 安全迁移：为现有数据库补全 inline_message_id 列
+                for stmt in (
+                    "ALTER TABLE shares ADD COLUMN inline_message_id TEXT",
+                    # 安全迁移：订阅表新增 name_locked / hints_json（老库自动补列）
+                    "ALTER TABLE subscriptions ADD COLUMN name_locked INTEGER NOT NULL DEFAULT 0",
+                    # autopurge: 连续自动刷新失败计数（删除后清零）
+                    "ALTER TABLE subscription_refresh ADD COLUMN fail_streak INTEGER NOT NULL DEFAULT 0",
+                    "ALTER TABLE subscriptions ADD COLUMN hints_json TEXT",
+                    "ALTER TABLE subscriptions ADD COLUMN manual_total REAL",
+                    "ALTER TABLE subscriptions ADD COLUMN manual_used REAL",
+                    "ALTER TABLE subscriptions ADD COLUMN manual_expire INTEGER",
+                    # Recycle-bin snapshots must preserve locked names/manual limits.
+                    "ALTER TABLE deleted_subs ADD COLUMN name_locked INTEGER NOT NULL DEFAULT 0",
+                    "ALTER TABLE deleted_subs ADD COLUMN hints_json TEXT",
+                    "ALTER TABLE deleted_subs ADD COLUMN manual_total REAL",
+                    "ALTER TABLE deleted_subs ADD COLUMN manual_used REAL",
+                    "ALTER TABLE deleted_subs ADD COLUMN manual_expire INTEGER",
+                    # SEC-02: 聚合/合集链接 per-user 访问令牌（/agg/{token} /collect/{token}）
+                    "ALTER TABLE auth_users ADD COLUMN agg_token TEXT",
+                    # SB-28: 失效判定依据存在订阅本身（以前存在定时提醒表里，24 条只有 1 条有行）
+                    "ALTER TABLE subscriptions ADD COLUMN fail_streak INTEGER NOT NULL DEFAULT 0",
+                    "ALTER TABLE subscriptions ADD COLUMN last_ok_at INTEGER",
+                    "ALTER TABLE subscriptions ADD COLUMN err_kind TEXT",
+                ):
+                    try:
+                        await db.execute(stmt)
+                    except Exception:
+                        pass
+                await db.commit()
+            finally:
+                await db.close()
+            self._ready = True
 
     @asynccontextmanager
     async def connection(self) -> AsyncIterator[aiosqlite.Connection]:
+        if not self._ready:
+            await self.init()
         db = await aiosqlite.connect(self.path)
         db.row_factory = aiosqlite.Row
+        # 每个连接都要设，init() 只跑一次，后面的连接不会继承。
         try:
-            await db.executescript(SCHEMA)
-            # 安全迁移：为现有数据库补全 inline_message_id 列
-            try:
-                await db.execute("ALTER TABLE shares ADD COLUMN inline_message_id TEXT")
-            except Exception:
-                pass
-            # 安全迁移：订阅表新增 name_locked / hints_json（老库自动补列）
-            for stmt in (
-                "ALTER TABLE subscriptions ADD COLUMN name_locked INTEGER NOT NULL DEFAULT 0",
-                "ALTER TABLE subscriptions ADD COLUMN hints_json TEXT",
-                "ALTER TABLE subscriptions ADD COLUMN manual_total REAL",
-                "ALTER TABLE subscriptions ADD COLUMN manual_used REAL",
-                "ALTER TABLE subscriptions ADD COLUMN manual_expire INTEGER",
-            ):
-                try:
-                    await db.execute(stmt)
-                except Exception:
-                    pass
-            await db.commit()
+            await db.execute("PRAGMA busy_timeout=5000")
+        except Exception:  # noqa: BLE001
+            pass
+        try:
             yield db
         finally:
             await db.close()
@@ -246,6 +305,7 @@ class Store:
             "traffic_total", "nodes_json", "last_error", "created_at",
             "name_locked", "hints_json",
             "manual_total", "manual_used", "manual_expire",
+            "fail_streak", "last_ok_at", "err_kind",
         }
         unknown = set(fields) - allowed
         if unknown:
@@ -276,8 +336,9 @@ class Store:
         async with self.connection() as db:
             await db.execute(
                 """INSERT INTO deleted_subs
-                (user_id,name,url,token,expire_at,traffic_used,traffic_total,nodes_json,last_error,created_at,deleted_at)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                (user_id,name,url,token,expire_at,traffic_used,traffic_total,nodes_json,last_error,created_at,deleted_at,
+                 name_locked,hints_json,manual_total,manual_used,manual_expire)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     user_id,
                     sub["name"],
@@ -290,8 +351,14 @@ class Store:
                     sub["last_error"],
                     sub["created_at"],
                     now,
+                    sub.get("name_locked", 0),
+                    sub.get("hints_json"),
+                    sub.get("manual_total"),
+                    sub.get("manual_used"),
+                    sub.get("manual_expire"),
                 ),
             )
+            # 失败计数/上次成功时间随订阅删掉；恢复后重新累计（删前状态已在 last_error 里）
             cur = await db.execute(
                 "DELETE FROM subscriptions WHERE user_id=? AND id=?", (user_id, sub_id)
             )
@@ -308,6 +375,11 @@ class Store:
                     (user_id, f"%/sub/{sub['token']}%"),
                 )
                 purged = pcur.rowcount or 0
+            # autopurge：连刷新策略行一起清，防 streak/interval 孤儿残留；
+            # 恢复（restore_deleted）时会重新建行，streak 自然从 0 开始。
+            await db.execute(
+                "DELETE FROM subscription_refresh WHERE sub_id=?", (sub_id,)
+            )
             await db.commit()
         return {"name": sub["name"], "purged_links": purged}
 
@@ -322,6 +394,8 @@ class Store:
 
     async def restore_deleted(self, user_id: int, deleted_id: int) -> dict[str, Any] | None:
         async with self.connection() as db:
+            # Serialize claims of a recycle-bin item (double-click/concurrent restore).
+            await db.execute("BEGIN IMMEDIATE")
             cur = await db.execute(
                 "SELECT * FROM deleted_subs WHERE user_id=? AND id=?", (user_id, deleted_id)
             )
@@ -331,10 +405,11 @@ class Store:
             item = dict(row)
             now = int(time.time())
             token = item["token"] or secrets.token_urlsafe(12)
-            await db.execute(
+            inserted = await db.execute(
                 """INSERT INTO subscriptions
-                (user_id,name,url,token,expire_at,traffic_used,traffic_total,nodes_json,last_error,created_at,updated_at)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                (user_id,name,url,token,expire_at,traffic_used,traffic_total,nodes_json,last_error,created_at,updated_at,
+                 name_locked,hints_json,manual_total,manual_used,manual_expire)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     user_id,
                     item["name"],
@@ -347,12 +422,19 @@ class Store:
                     item["last_error"],
                     item["created_at"],
                     now,
+                    item.get("name_locked", 0),
+                    item.get("hints_json"),
+                    item.get("manual_total"),
+                    item.get("manual_used"),
+                    item.get("manual_expire"),
                 ),
             )
+            restored_id = inserted.lastrowid
             await db.execute("DELETE FROM deleted_subs WHERE id=?", (deleted_id,))
             await db.commit()
-        subs = await self.list_subs(user_id)
-        return subs[-1] if subs else None
+        # Collections sort before ordinary subscriptions; list_subs()[-1] may
+        # refer to a completely unrelated subscription after restoring one.
+        return await self.get_sub(user_id, restored_id)
 
     async def renumber(self, user_id: int) -> int:
         # Display numbers are derived from ORDER BY id; never rewrite rows here.
@@ -461,6 +543,15 @@ class Store:
             )
             await db.commit()
             return cur.rowcount > 0
+
+    async def delete_temp_by_id(self, user_id: int, temp_id: int) -> bool:
+        """Delete one temp node by row id (collection dead-node cleanup)."""
+        async with self.connection() as db:
+            cur = await db.execute(
+                "DELETE FROM temp_nodes WHERE user_id=? AND id=?", (user_id, temp_id)
+            )
+            await db.commit()
+            return bool(cur.rowcount)
 
     async def clear_temp(self, user_id: int) -> int:
         async with self.connection() as db:
@@ -603,6 +694,29 @@ class Store:
             )
             return [dict(row) for row in await cur.fetchall()]
 
+    async def bump_refresh_fail_streak(self, sub_id: int) -> int:
+        """自增并返回连续失败计数（仅自动链路调用）。"""
+        async with self.connection() as db:
+            await db.execute(
+                "UPDATE subscription_refresh SET fail_streak=fail_streak+1 WHERE sub_id=?",
+                (sub_id,),
+            )
+            await db.commit()
+            async with db.execute(
+                "SELECT fail_streak FROM subscription_refresh WHERE sub_id=?",
+                (sub_id,),
+            ) as cur:
+                row = await cur.fetchone()
+                return int(row[0]) if row else 1
+
+    async def clear_refresh_fail_streak(self, sub_id: int) -> None:
+        async with self.connection() as db:
+            await db.execute(
+                "UPDATE subscription_refresh SET fail_streak=0 WHERE sub_id=?",
+                (sub_id,),
+            )
+            await db.commit()
+
     async def mark_subscription_checked(
         self,
         sub_id: int,
@@ -646,6 +760,41 @@ class Store:
             cur = await db.execute("SELECT * FROM auth_users WHERE user_id=?", (int(user_id),))
             row = await cur.fetchone()
             return dict(row) if row else None
+
+    async def get_or_create_agg_token(self, user_id: int) -> str:
+        """SEC-02：取/发该用户的聚合·合集访问令牌（长期不变，/agg/ /collect/ 链接用）。
+
+        仅授权链路的调用方应进入此函数；若 user 不在 auth_users（异常调用），
+        落库为 blocked——token 可发但 allowed() 恒 False，不会因此越权。
+        """
+        uid = int(user_id)
+        async with self.connection() as db:
+            cur = await db.execute("SELECT agg_token FROM auth_users WHERE user_id=?", (uid,))
+            row = await cur.fetchone()
+            if row and row[0]:
+                return str(row[0])
+            token = secrets.token_urlsafe(12)
+            upd = await db.execute(
+                "UPDATE auth_users SET agg_token=? WHERE user_id=?", (token, uid)
+            )
+            if upd.rowcount == 0:
+                await db.execute(
+                    "INSERT INTO auth_users(user_id,status,agg_token) VALUES(?,'blocked',?)",
+                    (uid, token),
+                )
+            await db.commit()
+            return token
+
+    async def user_id_by_agg_token(self, token: str) -> int | None:
+        """SEC-02：token -> user_id；查无返回 None（handler 统一 404，不泄露存在性）。"""
+        if not token or len(str(token)) > 128:
+            return None
+        async with self.connection() as db:
+            cur = await db.execute(
+                "SELECT user_id FROM auth_users WHERE agg_token=?", (str(token),)
+            )
+            row = await cur.fetchone()
+            return int(row[0]) if row else None
 
     async def auth_is_approved(self, user_id: int) -> bool:
         row = await self.auth_get(user_id)
