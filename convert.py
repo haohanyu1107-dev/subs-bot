@@ -1372,7 +1372,7 @@ def _retriable_fetch_err(err: str | None) -> bool:
     # 2026-11-08：403/429 必须算可重试。机场源站常按 UA 分流行为，
     # clash.meta 会被 Cloudflare 挑战（403 Just a moment）或限流（429），
     # 换真实客户端 UA 就能拿到 200。原实现漏了这两个码，导致备用 UA 永不触发。
-    # 注意：token 真死（正文 "token is error"）由 _probe_dead_token 单独识别，
+    # 注意：token 真死（正文 "token is error"）由 _dead_token_from_evidence 读取证据判定，
     # 不走轮询，避免无谓的额外请求。这里保持 err 文本格式不变 ——
     # bot.py 的健康判定（subHealth）依赖 "HTTP 403" 这个正则。
     if "http 403" in e or "http 429" in e:
@@ -1386,21 +1386,21 @@ def _retriable_fetch_err(err: str | None) -> bool:
     return any(k in e for k in keys)
 
 
-async def _probe_dead_token(url: str, timeout: int) -> bool:
-    """轻量旁路探测：源站正文是否明确写了 "token is error"。
+def _dead_token_from_evidence(meta: dict[str, Any]) -> bool:
+    """「token 真死」判定 —— 只读主抓取已经拿到的响应证据，不再发新请求。
 
-    不改 err 文本格式（bot.py 健康判定依赖 "HTTP 403" 正则），
-    所以单独探测一次正文来区分「token 真死」与「CF 挑战/UA 拦截」。
+    2026-11-27 P1#6：原实现 ``_probe_dead_token`` 会为了区分「token 真死」与
+    「CF 挑战/UA 拦截」**另发一次请求**，而且这条路完全绕过了主抓取的三道防线：
+    不查 ``_guard_url``（可被 302 到 127.0.0.1 的内网目标）、``allow_redirects=True``
+    （自动跟到内网）、``resp.text()`` 无字节上限（正文可直接撑爆内存）。
+    实测：主路径拦下内网地址后，旁路仍然把 GET 发了出去。
+
+    现在改为纯函数：``_fetch_subscription_once`` 在 HTTP>=400 分支已经把正文前
+    1024 字符交给 ``classify_error_body``，结论以 ``token_error`` 标签存进
+    ``meta["_error_evidence"]``。有标签即判定真死，无标签就不猜。
     """
     try:
-        timeout_obj = aiohttp.ClientTimeout(total=min(timeout, 15))
-        async with aiohttp.ClientSession(timeout=timeout_obj) as session:
-            async with session.get(url, headers={"User-Agent": CLASH_SUB_UA},
-                                   allow_redirects=True) as resp:
-                if resp.status not in (401, 403):
-                    return False
-                body = await resp.text(errors="replace")
-                return _is_dead_token_response(resp.status, body)
+        return str((meta or {}).get("_error_evidence") or "") == "token_error"
     except Exception:
         return False
 
@@ -1437,8 +1437,8 @@ async def _fetch_with_ua_rotation(url: str, timeout: int,
             if ph_candidate is None:
                 ph_candidate = (nodes, meta, err)
             continue
-        # token 真死：不再轮询
-        if await _probe_dead_token(url, timeout):
+        # token 真死：不再轮询（证据来自本次响应的分类结果，零额外请求）
+        if _dead_token_from_evidence(meta):
             break
         # 与 UA 无关的错误 -> 停
         if err and not _retriable_fetch_err(err):
@@ -2269,10 +2269,15 @@ def to_egern(nodes: list[dict[str, Any]]) -> str:
       3. 自动测速组类型是 ``auto_test``（不是 url-test）
     字段与段名对齐官方文档 egernapp.com/zh-CN/docs/configuration/*
     """
+    # 2026-11-27 P1#8 同族：这些协议的 TLS 是协议固有属性，源数据里不一定有
+    # ``tls: true`` —— Clash YAML 与 trojan/anytls/tuic/hysteria2 分享链接都不写，
+    # 内核却一律按 TLS 连。只看 n["tls"] 会把它们渲染成明文，节点静默不通。
+    TLS_INHERENT = ("trojan", "anytls", "tuic", "hysteria2", "hy2")
+
     def _transport(n: dict[str, Any]) -> dict[str, Any] | None:
         """传输层：ws/wss、http1/http2、grpc、tls/tcp。"""
         net = str(n.get("network") or "").lower()
-        tls = bool(n.get("tls"))
+        tls = bool(n.get("tls")) or str(n.get("type") or "").lower() in TLS_INHERENT
         sni = n.get("sni") or n.get("servername")
         skip = n.get("skip-cert-verify")
         # 2026-10-18：Egern 支持 Reality，但此前完全没写 reality 段，
@@ -2694,9 +2699,19 @@ def to_singbox(nodes: list[dict[str, Any]]) -> str:
                 "server_port": int(port),
                 "password": n.get("password") or "",
             })
-            tls = _sb_tls(n, server)
-            if tls:
-                ob["tls"] = tls
+            # ⚠️ 2026-11-27 P1#8：trojan 天生强制 TLS。URI 解析不写 ``tls`` 布尔
+            #    （对齐 Sub-Store），此时 ``_sb_tls`` 返回 None，渲染出的 outbound
+            #    就裸着没有 tls —— sni/insecure/alpn 一起丢。sing-box 的 schema
+            #    校验（check 退出 0）发现不了这种语义缺陷，客户端导入后节点静默不通。
+            #    Node 侧 normTls 一直会补，两端因此漂移。这里与 hysteria2/anytls
+            #    同策略：缺省即补 tls.enabled，并保住 sni。
+            tls = _sb_tls(n, server) or {"enabled": True}
+            tls.setdefault("enabled", True)
+            tls.setdefault(
+                "server_name",
+                str(n.get("sni") or n.get("servername") or server),
+            )
+            ob["tls"] = tls
             tr = _sb_transport(n)
             if tr:
                 ob["transport"] = tr
