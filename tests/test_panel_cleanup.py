@@ -95,12 +95,17 @@ async def main():
     ok(src.count('callback_data="auto:openpanel"') >= 2,
        "确认页按钮已加（cmd_update_all_ask + list:updateall 两处）",
        src.count('callback_data="auto:openpanel"'))
-    ok('data == "auto:openpanel"' in src, "auto:openpanel 处理分支存在")
+    # 2026-11-27 模块化：auto:* 分支已切到 subs_auto.py，源码断言改为跨模块查。
+    _root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    _auto_path = os.path.join(_root, "subs_auto.py")
+    _auto_src = open(_auto_path, encoding="utf-8").read() if os.path.exists(_auto_path) else ""
+    _allsrc = src + _auto_src
+    ok('data == "auto:openpanel"' in _allsrc, "auto:openpanel 处理分支存在")
 
     # ── [4] auto:openpanel 回调可用（沙箱验证不抛异常）──
     print("\n[4] auto:openpanel 回调")
     # 用真实 handleCallback 路径模拟（会走 tgCall 假 token，不抛异常即可）
-    src_check = 'cmd_auto_from_callback(q, context, user_id)' in src
+    src_check = 'cmd_auto_from_callback(q, context, user_id)' in _allsrc
     ok(src_check, "openpanel → cmd_auto_from_callback 调用链存在")
 
     # ── [5] HELP_TEXT 同步 ──
