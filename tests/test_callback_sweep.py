@@ -172,57 +172,63 @@ async def run_case(data: str, expect_kb: bool = False) -> tuple[bool, str]:
     return True, ""
 
 
+def build_cases(ids: dict) -> list[tuple[str, bool]]:
+    """所有要点的 callback_data（依赖 seed 出来的真实 id）。"""
+    s1, s2, code = ids["s1"], ids["s2"], ids["code"]
+    map_id = ids["map_id"]
+    return [
+    ("noop", False),
+    ("list:home", True),
+    ("list:page:0", True),
+    ("list:jump", False),
+    (f"sub:open:{s1}:0", True),
+    (f"sub:open:{s2}:0", True),
+    (f"sub:back:{s1}", True),
+    (f"sub:vn:{s1}:0:0", True),
+    (f"sub:vn:{s1}:1:0", True),
+    (f"sub:short:{s1}", True),
+    (f"sub:tokenask:{s1}", True),
+    (f"sub:tokenask:{s1}:{s1}", True),
+    (f"sub:token:{s1}", True),
+    (f"sub:rename:{s1}:{s1}", False),
+    (f"sub:editurl:{s1}:{s1}", False),
+    (f"sub:setflow:{s1}:{s1}", False),
+    (f"sub:setexp:{s1}:{s1}", False),
+    (f"sub:mflow:{s1}:unlimited:{s1}", True),
+    (f"sub:mflow:{s1}:clear:{s1}", True),
+    (f"sub:mexp:{s1}:unlimited:{s1}", True),
+    (f"sub:mexp:{s1}:clear:{s1}", True),
+    (f"sub:delask:{s2}:{s2}", True),
+    ("list:updateall", False),
+    ("path:add", False),
+    (f"path:delete:{map_id}", True),
+    ("ad:toggle:off", True),
+    ("ad:toggle:lite", True),
+    ("route:toggle:off", True),
+    ("route:toggle:on", True),
+    ("anytls:toggle:off", True),
+    ("auto:openpanel", True),
+    ("guard:panel", True),
+    ("guard:toggle:ua", True),
+    ("guard:toggle:ip", True),
+    ("guard:log", False),
+    ("guard:resetip", False),
+    ("auth:no:0", False),
+    ("auth:req", False),
+    ("auth:st", False),
+    ("auth:re", False),
+    ("cpdel:no:0", False),
+    (f"share:c:{code}", False),
+    ]
+
+
 async def main():
     ids = await seed()
     s1, s2, code = ids["s1"], ids["s2"], ids["code"]
     map_id = ids["map_id"]
     print(f"seed: sub1={s1} sub2={s2} short={code} map={map_id}")
 
-    # (callback_data, 期望下发键盘)
-    cases = [
-        ("noop", False),
-        ("list:home", True),
-        ("list:page:0", True),
-        ("list:jump", False),
-        (f"sub:open:{s1}:0", True),
-        (f"sub:open:{s2}:0", True),
-        (f"sub:back:{s1}", True),
-        (f"sub:vn:{s1}:0:0", True),
-        (f"sub:vn:{s1}:1:0", True),
-        (f"sub:short:{s1}", True),
-        (f"sub:tokenask:{s1}", True),
-        (f"sub:tokenask:{s1}:{s1}", True),
-        (f"sub:token:{s1}", True),
-        (f"sub:rename:{s1}:{s1}", False),
-        (f"sub:editurl:{s1}:{s1}", False),
-        (f"sub:setflow:{s1}:{s1}", False),
-        (f"sub:setexp:{s1}:{s1}", False),
-        (f"sub:mflow:{s1}:unlimited:{s1}", True),
-        (f"sub:mflow:{s1}:clear:{s1}", True),
-        (f"sub:mexp:{s1}:unlimited:{s1}", True),
-        (f"sub:mexp:{s1}:clear:{s1}", True),
-        (f"sub:delask:{s2}:{s2}", True),
-        ("list:updateall", False),
-        ("path:add", False),
-        (f"path:delete:{map_id}", True),
-        ("ad:toggle:off", True),
-        ("ad:toggle:lite", True),
-        ("route:toggle:off", True),
-        ("route:toggle:on", True),
-        ("anytls:toggle:off", True),
-        ("auto:openpanel", True),
-        ("guard:panel", True),
-        ("guard:toggle:ua", True),
-        ("guard:toggle:ip", True),
-        ("guard:log", False),
-        ("guard:resetip", False),
-        ("auth:no:0", False),
-        ("auth:req", False),
-        ("auth:st", False),
-        ("auth:re", False),
-        ("cpdel:no:0", False),
-        (f"share:c:{code}", False),
-    ]
+    cases = build_cases(ids)
 
     for data, kb in cases:
         ok, why = await run_case(data, expect_kb=kb)
