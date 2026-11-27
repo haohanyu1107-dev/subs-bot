@@ -183,7 +183,7 @@ async def main():
     # subs_short.py，函数定义不再在 bot.py。断言改为「跨模块计数」：
     # bot.py 的调用点 + 新模块里的定义都要算上，契约（四处入口都走这个函数）不变。
     _here = os.path.dirname(os.path.abspath(__file__))
-    _sibs = ["subs_short.py", "subs_format.py"]
+    _sibs = ["subs_short.py", "subs_format.py", "subs_admin.py", "subs_route.py"]
     _all_src = src + "".join(
         open(os.path.join(os.path.dirname(_here), f), encoding="utf-8").read()
         for f in _sibs if os.path.exists(os.path.join(os.path.dirname(_here), f))

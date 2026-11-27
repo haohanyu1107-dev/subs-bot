@@ -65,7 +65,17 @@ def main():
 
     print("\n[1] 入口关闭：cnretest 回调仍响应")
     ok('data.startswith("cnretest:")' in src, "cnretest 回调分支仍在")
-    ok("中国侧复测入口已关闭" in src, "返回「已关闭」文案，不是静默失联")
+    # 2026-11-27：cnretest 分支已切到 subs_admin.py，跨模块拼源码再断言
+    import os as _os
+    _root = _os.path.dirname(_os.path.abspath(src_path))
+    _extra = ""
+    for _m in ("subs_admin.py", "subs_route.py", "subs_guard.py"):
+        _p = _os.path.join(_root, _m)
+        if _os.path.exists(_p):
+            _extra += open(_p, encoding="utf-8").read()
+    src_all = src + _extra
+    ok('data.startswith("cnretest:")' in src_all, "cnretest 回调分支仍在")
+    ok("中国侧复测入口已关闭" in src_all, "返回「已关闭」文案，不是静默失联")
     ok("2026-10-30" in src, "关闭决定的注释仍保留（防误开）")
 
     print("\n[2] 死链不复活")

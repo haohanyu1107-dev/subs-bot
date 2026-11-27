@@ -99,6 +99,7 @@ from subs_share import format_split_share_content  # noqa: F401
 import subs_route as SR  # 开关面板组（2026-11-27 切出）
 from subs_route import anytls_panel_text  # noqa: F401
 import subs_guard as SG  # 守卫/回收站组（2026-11-27 切出）
+import subs_admin as SAD  # 规则/更新/聚合组（2026-11-27 切出）
 from db import Store, nodes_of
 import adblock_ext as AB
 import routing_ext as RT
@@ -4057,6 +4058,12 @@ async def _on_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         return
     data = q.data or ""
     user_id = update.effective_user.id if update.effective_user else 0
+    # ── 规则 / 更新 / 聚合（2026-11-27 切到 subs_admin）──
+    if (data.startswith("rule:") or data.startswith("cnretest:")
+            or data.startswith("upd:") or data.startswith("deadnodes:")
+            or data.startswith("agg:")):
+        if await SAD.handle(data, q, context, user_id, allowed):
+            return
     # ── 开关面板：去广告 / anytls / 分流（2026-11-27 切到 subs_route）──
     if data.startswith("ad:") or data.startswith("anytls:") or data.startswith("route:"):
         if await SR.handle(data, q, context, user_id, allowed):
@@ -4115,60 +4122,6 @@ async def _on_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         with suppress(Exception):
             await q.edit_message_text(prefix + page_text, parse_mode=ParseMode.HTML, reply_markup=page_kb)
         return
-    if data.startswith("rule:open:"):
-        sub_id = int(data.split(":")[-1])
-        text_out, keyboard = await render_rules(user_id, sub_id)
-        with suppress(Exception):
-            await q.edit_message_text(
-                text_out,
-                parse_mode=ParseMode.HTML,
-                reply_markup=keyboard,
-                disable_web_page_preview=True,
-            )
-        return
-    if data.startswith("rule:preview:"):
-        sub_id = int(data.split(":")[-1])
-        sub = await store.get_sub(user_id, sub_id)
-        if not sub:
-            await q.answer("订阅不存在", show_alert=True)
-            return
-        nodes = await nodes_with_rules(user_id, sub)
-        names = [str(node.get("name") or "未命名") for node in nodes[:30]]
-        preview = "\n".join(f"• {html.escape(name)}" for name in names) or "规则过滤后没有剩余节点。"
-        with suppress(Exception):
-            await q.edit_message_text(
-                f"🧪 <b>规则预览</b> · {len(nodes)} 个节点\n\n{preview}",
-                parse_mode=ParseMode.HTML,
-                reply_markup=InlineKeyboardMarkup(
-                    [[InlineKeyboardButton("⬅️ 返回规则", callback_data=f"rule:open:{sub_id}")]]
-                ),
-            )
-        return
-    if data.startswith("rule:clear:"):
-        sub_id = int(data.split(":")[-1])
-        await store.clear_subscription_rules(user_id, sub_id)
-        text_out, keyboard = await render_rules(user_id, sub_id)
-        with suppress(Exception):
-            await q.edit_message_text(
-                text_out,
-                parse_mode=ParseMode.HTML,
-                reply_markup=keyboard,
-                disable_web_page_preview=True,
-            )
-        return
-    if data.startswith("rule:del:"):
-        _, _, sub_raw, rule_raw = data.split(":", 3)
-        sub_id = int(sub_raw)
-        await store.delete_subscription_rule(user_id, sub_id, int(rule_raw))
-        text_out, keyboard = await render_rules(user_id, sub_id)
-        with suppress(Exception):
-            await q.edit_message_text(
-                text_out,
-                parse_mode=ParseMode.HTML,
-                reply_markup=keyboard,
-                disable_web_page_preview=True,
-            )
-        return
     if data.startswith("deadnodes:"):
         kind = data.split(":")[1] if data.count(":") >= 1 else ""
         if kind in ("page", "export"):
@@ -4209,21 +4162,6 @@ async def _on_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             return
         with suppress(Exception):
             await q.answer()
-        return
-    if data.startswith("cnretest:"):
-        # 2026-10-30 按需求关闭：历史消息里残留的「中国侧复测」按钮也不再触发复测
-        sub_id = int(data.split(":")[-1])
-        await q.answer("该入口已关闭")
-        _cn_off = "🚫 <b>中国侧复测入口已关闭</b>" + chr(10) + "<i>直接看「📶 延迟测试」的国内实测结果即可。</i>"
-        with suppress(Exception):
-            await q.edit_message_text(
-                _cn_off,
-                parse_mode=ParseMode.HTML,
-                reply_markup=InlineKeyboardMarkup([[
-                    InlineKeyboardButton("⬅️ 返回", callback_data=(
-                        "collect:home" if sub_id == 0 else f"sub:open:{sub_id}:0"))]]),
-                disable_web_page_preview=True,
-            )
         return
     if data.startswith("sub:ping:"):
         sub_id = int(data.split(":")[-1])
@@ -4364,58 +4302,6 @@ async def _on_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             reply_markup=keyboard,
             parse_mode=ParseMode.HTML,
         )
-        return
-    if data == "upd:cancel":
-        cancel_kb = InlineKeyboardMarkup([
-            [
-                InlineKeyboardButton("📦 订阅列表", callback_data="list:page:0"),
-                InlineKeyboardButton("🏠 主菜单", callback_data="list:home"),
-            ]
-        ])
-        with suppress(Exception):
-            await q.edit_message_text("已取消更新。", reply_markup=cancel_kb)
-        return
-    if data == "upd:run":
-        await q.edit_message_text("🔄 开始更新所有订阅…")
-        await run_update_all(update, context)
-        return
-    if data == "upd:deadnodes":
-        subs = await store.list_subs(user_id, with_nodes=True)
-        with suppress(Exception):
-            await q.answer()
-        await deadnodes_run(user_id, q.message, subs)
-        return
-    if data == "upd:keepfailed":
-        keep_kb = InlineKeyboardMarkup([
-            [
-                InlineKeyboardButton("📦 订阅列表", callback_data="list:page:0"),
-                InlineKeyboardButton("🏠 主菜单", callback_data="list:home"),
-            ]
-        ])
-        with suppress(Exception):
-            await q.edit_message_text("已保留疑似失效订阅。", reply_markup=keep_kb)
-        return
-    if data == "upd:delfailed":
-        subs = await store.list_subs(user_id)
-        doomed = [x for x in subs if subscription_deletable(x)]
-        detail = failed_detail_lines(subs, doomed, 10, order=subs)
-        removed = 0
-        for sub in doomed:
-            if await store.delete_sub(user_id, int(sub["id"])):
-                removed += 1
-        done_kb = InlineKeyboardMarkup([
-            [
-                InlineKeyboardButton("📦 订阅列表", callback_data="list:page:0"),
-                InlineKeyboardButton("🏠 主菜单", callback_data="list:home"),
-            ]
-        ])
-        text = f"✅ 已删除 {removed} 条失效/耗尽/过期订阅。"
-        text += "\n<i>30 天内可在「♻️ 回收站」恢复</i>"
-        if detail:
-            text += f"\n\n{detail}"
-        text += f"\n\n<i>剩余 {len(subs) - removed} 个订阅</i>"
-        with suppress(Exception):
-            await q.edit_message_text(text, reply_markup=done_kb, parse_mode=ParseMode.HTML)
         return
     if data.startswith("sub:exittext:"):
         sid_raw = data.split(":")[-1]
@@ -4626,67 +4512,6 @@ async def _on_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE) 
                     disable_web_page_preview=True,
                 )
             return
-    if data == "agg:home":
-        text, kb = aggregate_picker()
-        with suppress(Exception):
-            await q.edit_message_text(
-                text,
-                parse_mode=ParseMode.HTML,
-                reply_markup=kb,
-                disable_web_page_preview=True,
-            )
-        return
-    if data.startswith("agg:platform:"):
-        platform = data.rsplit(":", 1)[-1]
-        text, kb = aggregate_platform_picker(platform)
-        with suppress(Exception):
-            await q.edit_message_text(
-                text,
-                parse_mode=ParseMode.HTML,
-                reply_markup=kb,
-                disable_web_page_preview=True,
-            )
-        return
-    if data.startswith("agg:fmt:"):
-        client = format_key(data.split(":", 2)[-1])
-        nodes = await mapped_nodes_for_user(user_id)
-        if not nodes:
-            await q.answer("暂无可导出的节点", show_alert=True)
-            return
-        kind = normalize_format(client)
-        label = format_label(client)
-        _agg_token = await store.get_or_create_agg_token(user_id)
-        target = agg_smart_url(_agg_token) if client == "smart" else agg_url(_agg_token, kind)
-        if client != "smart":
-            try:
-                size = len(render_nodes(nodes, kind))
-            except Exception as exc:  # noqa: BLE001
-                log.warning("aggregate format precheck failed (%s): %s", kind, exc)
-                size = 0
-            if not size:
-                await q.answer(f"{label} 无可用节点", show_alert=True)
-                return
-        code = await store.create_short(user_id, target)
-        short = f"{PUBLIC_BASE_URL}/s/{code}"
-        text = short_result_text(
-            label=label,
-            scope="聚合订阅",
-            subtitle=f"共 {len(nodes)} 个节点，链接长期有效；格式已按所选客户端生成。",
-            short=short,
-            client=client,
-            deeplink_name="聚合订阅",
-        )
-        await q.message.reply_html(
-            text,
-            reply_markup=short_result_markup(
-                short=short,
-                short_code=code,
-                back_label="⬅️ 返回平台",
-                back_callback="agg:home",
-            ),
-            disable_web_page_preview=True,
-        )
-        return
     if data.startswith("list:page:"):
         page = int(data.split(":")[-1])
         text, kb = await render_list(user_id, page)
@@ -6432,6 +6257,7 @@ def build_app() -> Application:
     SS.set_deps(store=store, get_bot_username=get_bot_username)
     SR.set_deps(store=store, allowed=allowed, invalidate=invalidate_sub_cache)
     SG.set_deps(store=store, allowed=allowed)
+    SAD.set_deps(store=store, allowed=allowed)
     import compat_ext as CE
     CE.attach(app)
     app.add_error_handler(on_error)
