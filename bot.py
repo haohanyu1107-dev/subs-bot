@@ -462,7 +462,7 @@ def _detail_autoread_allowed(sub_id: int) -> bool:
         return False
     _DETAIL_AUTOREAD_AT[int(sub_id)] = now
     return True
-async def refresh_sub(user_id: int, sub: dict[str, Any], rename: bool = False, *, fetch_result: tuple | None = None) -> dict[str, Any]:
+async def _refresh_sub_impl(user_id: int, sub: dict[str, Any], rename: bool = False, *, fetch_result: tuple | None = None) -> dict[str, Any]:
     # 本地上传与合集没有远程源站，保留已入库数据。
     source_url = str(sub.get("url") or "")
     if source_url.startswith(("uploaded://", "collect://")):
@@ -514,6 +514,39 @@ async def refresh_sub(user_id: int, sub: dict[str, Any], rename: bool = False, *
     updated = await store.update_sub(user_id, int(sub["id"]), **fields)
     invalidate_sub_cache("refresh")
     return updated or sub
+# 2026-11-27 单飞（single-flight）：同一订阅的并发刷新只允许一次源站请求。
+# 背景：后台自动刷新（auto_refresh_loop）与用户点「🔄 刷新」/ 详情页自动重读
+# 可能同时打到同一条订阅 -> 两次抓取、两次写库，机场侧限速更容易被触发，
+# fail_streak 也会被重复累加。这里按 (user_id, sub_id, rename) 共享同一个 Task，
+# 后到的调用直接复用前一次的结果。
+# 注意：带 fetch_result 的调用（add_verified_subscription 已提前抓过）不参与单飞，
+# 否则会拿到别人的抓取结果。
+_REFRESH_INFLIGHT: dict[tuple[int, int, bool], asyncio.Task] = {}
+
+
+async def refresh_sub(user_id: int, sub: dict[str, Any], rename: bool = False,
+                      *, fetch_result: tuple | None = None) -> dict[str, Any]:
+    if fetch_result is not None:
+        return await _refresh_sub_impl(user_id, sub, rename, fetch_result=fetch_result)
+    key = (int(user_id), int(sub["id"]), bool(rename))
+    running = _REFRESH_INFLIGHT.get(key)
+    if running is not None and not running.done():
+        return await asyncio.shield(running)
+    task = asyncio.ensure_future(_refresh_sub_impl(user_id, sub, rename))
+    _REFRESH_INFLIGHT[key] = task
+
+    def _settle(t: "asyncio.Task", _key: tuple[int, int, bool] = key) -> None:
+        # 先摘除再取异常：所有调用方都被取消时也要把异常取走，
+        # 避免 "Task exception was never retrieved" 噪声日志。
+        if _REFRESH_INFLIGHT.get(_key) is t:
+            _REFRESH_INFLIGHT.pop(_key, None)
+        if not t.cancelled():
+            t.exception()
+
+    task.add_done_callback(_settle)
+    return await asyncio.shield(task)
+
+
 async def add_verified_subscription(user_id: int, name: str, url: str, *, name_locked: bool = False) -> tuple[dict[str, Any] | None, str | None]:
     result = await fetch_subscription(url)
     nodes, _meta, error = result
