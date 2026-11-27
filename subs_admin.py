@@ -19,7 +19,6 @@ from typing import Any
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.constants import ParseMode
 from telegram.ext import ContextTypes
-from telegram import Update
 from contextlib import suppress
 from types import SimpleNamespace
 import html
@@ -27,7 +26,23 @@ import logging
 
 from config import PUBLIC_BASE_URL
 from subs_format import format_key, normalize_format
+from subs_list import aggregate_picker, aggregate_platform_picker
 from subs_short import short_result_markup, short_result_text
+
+# bot 顶层依赖（启动自检：缺符号直接启动失败，而不是等用户点到）。
+REQUIRES_BOT = (
+    "agg_url",
+    "agg_smart_url",
+    "deadnodes_run",
+    "failed_detail_lines",
+    "mapped_nodes_for_user",
+    "nodes_with_rules",
+    "render_nodes",
+    "render_rules",
+    "run_update_all",
+    "subscription_deletable",
+    "store",
+)
 
 _DEPS: dict = {}
 
@@ -40,20 +55,23 @@ log = logging.getLogger("subs-bot")
 
 
 def _bot_attr(name: str):
-    import bot as _b
+    import _botmod
+    _b = _botmod.bot_module()
     return getattr(_b, name)
 
 
 def _store():
     if "store" not in _DEPS:
-        import bot as _b
+        import _botmod
+        _b = _botmod.bot_module()
         _DEPS["store"] = _b.store
     return _DEPS["store"]
 
 
 def _fmt() -> Any:
     """bot 顶层的渲染/查询函数（惰性取，避免循环导入）。"""
-    import bot as _b
+    import _botmod
+    _b = _botmod.bot_module()
     return _b
 
 
@@ -68,8 +86,6 @@ async def handle(data: str, q, context: ContextTypes.DEFAULT_TYPE,
         return True
     store = _store()
     _b = _fmt()
-    aggregate_picker = _b.aggregate_picker
-    aggregate_platform_picker = _b.aggregate_platform_picker
     agg_url = _b.agg_url
     agg_smart_url = _b.agg_smart_url
     deadnodes_run = _b.deadnodes_run

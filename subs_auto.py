@@ -16,6 +16,11 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.constants import ParseMode
 from telegram.ext import ContextTypes
 
+# bot 顶层依赖（启动自检用）。
+REQUIRES_BOT = (
+    "store",
+)
+
 _DEPS: dict = {}
 
 
@@ -28,7 +33,8 @@ def _store():
     # 兜底：测试 / 独立脚本可能没走 build_app()，此时现取 bot.store。
     # 只在缺失时 import，正常启动路径零开销，也不会形成循环导入。
     if "store" not in _DEPS:
-        import bot as _b
+        import _botmod
+        _b = _botmod.bot_module()
 
         _DEPS["store"] = _b.store
     return _DEPS["store"]

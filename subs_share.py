@@ -11,12 +11,20 @@ _store() 缺省时惰性取 bot.store。
 from contextlib import suppress
 
 import html
+import logging
 import time
 from typing import Any
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.constants import ParseMode
-from telegram.ext import ContextTypes
+
+log = logging.getLogger("subs-bot")
+
+# bot 顶层依赖（启动自检用）。
+REQUIRES_BOT = (
+    "get_bot_username",
+    "store",
+)
 
 _DEPS: dict = {}
 
@@ -27,7 +35,8 @@ def set_deps(**kw) -> None:
 
 def _store():
     if "store" not in _DEPS:
-        import bot as _b
+        import _botmod
+        _b = _botmod.bot_module()
 
         _DEPS["store"] = _b.store
     return _DEPS["store"]
@@ -35,7 +44,8 @@ def _store():
 
 def _bot_username(bot: Any = None) -> str:
     if "get_bot_username" not in _DEPS:
-        import bot as _b
+        import _botmod
+        _b = _botmod.bot_module()
 
         _DEPS["get_bot_username"] = _b.get_bot_username
     return _DEPS["get_bot_username"](bot)
@@ -45,6 +55,11 @@ async def handle(data: str, q, context, user_id: int, allowed) -> bool:
     """share:* 回调分发。命中返回 True。"""
     store = _store()
     if data.startswith("share:c:"):
+        # 2026-11-27：share:* 排在 bot.py 的 deny 之前（申请人也能点），
+        # 于是这里必须自己校验 —— 否则拿到分享码的陌生人可以领走完整订阅 URL。
+        if not allowed(user_id):
+            await q.answer("此 Bot 需要授权使用，请先发送 /start 申请。", show_alert=True)
+            return True
         code = data.split(":")[-1]
         ok, msg, share = await store.claim_share(code, user_id)
         if not ok:
@@ -58,7 +73,6 @@ async def handle(data: str, q, context, user_id: int, allowed) -> bool:
             return
         # 成功：尝试通过私聊把内容发给他 (各字段独立隔离灰框，轻触即可单独复制)
         sent_pm = False
-        pm_err = ""
         split_body = format_split_share_content(share["content"])
         pm_text = (
             "🎁 <b>您领取的私密分享内容如下：</b>\n"
@@ -75,7 +89,7 @@ async def handle(data: str, q, context, user_id: int, allowed) -> bool:
             )
             sent_pm = True
         except Exception as e:
-            pm_err = str(e)
+            log.warning("私信投递失败：%s", e)
         bot_user = _bot_username(context.bot)
         if sent_pm:
             alert_msg = (

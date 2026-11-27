@@ -41,6 +41,13 @@ ALLOWED_USER_IDS = {
     for x in os.environ.get("ALLOWED_USER_IDS", "").split(",")
     if x.strip().isdigit()
 }
+# 2026-11-27：管理员与「被授权用户」分家。ADMIN_IDS 未配置时沿用 ALLOWED_USER_IDS
+# （历史部署行为不变），但「名单为空」不再等于「人人可用」——见 bot.allowed()。
+ADMIN_IDS = {
+    int(x.strip())
+    for x in os.environ.get("ADMIN_IDS", os.environ.get("ALLOWED_USER_IDS", "")).split(",")
+    if x.strip().isdigit()
+}
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://127.0.0.1:8787").rstrip("/")
 # 默认只监听本机：对外一律由 nginx 反代，漏配 HTTP_HOST 时也不会把端口直接暴露到公网。
 HTTP_HOST = os.environ.get("HTTP_HOST", "127.0.0.1")

@@ -6,8 +6,11 @@
   - 流量/到期生效值（manual_* 手动覆盖优先于源站值）
   - 人类可读格式化（hum_gb / flow_hint_text / _expire_hint_of）
 
-切出的目的是把 7300 行的单文件拆成可单测的小模块；行为零改动，
-bot.py 用 `from subs_format import *` 保持所有旧调用点不变。
+切出的目的是把 7300 行的单文件拆成可单测的小模块；行为零改动。
+bot.py 用显式 `from subs_format import (...)` 引入——2026-11-27 起星号导入
+已全部替换：星号导入让 pyflakes 退化成一片 may-be-undefined 噪音，正是
+「/list 少搬一个符号 → 线上 NameError」那次故障的遮掩物。漏符号现在由
+audit_names.py + tests/test_static_names.py 在提交前拦下。
 
 切出前做过依赖闭包分析：21 个符号对 bot.py 其余部分零引用，
 只依赖标准库 re / typing / json 与 convert.is_unlimited_total。

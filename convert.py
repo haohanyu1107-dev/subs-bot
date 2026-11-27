@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import asyncio
 import ipaddress
 import json
 import re
@@ -743,9 +744,15 @@ def parse_json_meta(text: str) -> dict[str, Any]:
         dl = _num(src.get("download", src.get("down")))
         total = _num(src.get("total", src.get("traffic_total")))
         if total and total > 0:
-            # 小于 1e9 的按 GB 计，否则视为字节
-            # 与响应头解析和数据库统一为 GB；大数输入为字节。
-            divisor = 1024 ** 3 if total >= 1e9 else 1.0
+            # 2026-11-27：原来「<1e9 当作 GB」，500MB 套餐（total=524288000）
+            # 会被原样当 GB（5.2 亿 GB）并判成「不限量」，对试用档过度承诺。
+            # 改成用 used/total 的关系判断量级：used 比 total 大且已达 MB 级，
+            # 说明两者都是字节；否则按来源声明（GB）解释。
+            divisor = 1.0
+            if total >= 1e9:
+                divisor = 1024 ** 3
+            elif (up + dl) > total and (up + dl) >= 1e6:
+                divisor = 1024 ** 3
             out["traffic_total"] = total / divisor
             out["traffic_used"] = (up + dl) / divisor
         exp = _num(src.get("expire", src.get("expire_at", src.get("expired_at"))))
@@ -1094,7 +1101,7 @@ def _fetch_err_text(e: BaseException) -> str:
 MAX_FETCH_BYTES = 12 * 1024 * 1024
 
 
-def _public_resolve(host: str, timeout: float = 3.0) -> list:
+def _public_resolve_sync(host: str, timeout: float = 3.0) -> list:
     # 用公共 DNS 的 DoH（阿里 / Cloudflare）取真实地址，绕开本机 mihomo 的 fake-ip 劫持。
     # 不引入 dnspython：直接发 HTTP 请求解析 JSON。
     # 2026-10-28：DoH 全挂时不能返回空列表（等于放行），改走系统解析兜底，
@@ -1151,7 +1158,7 @@ def _addr_blocked(ip) -> bool:
     )
 
 
-def _guard_url(url: str) -> None:
+def _guard_host_checks(url: str) -> str:
     parsed = urlparse(url)
     if parsed.scheme not in {"http", "https"}:
         raise ValueError(f"unsupported scheme: {parsed.scheme}")
@@ -1164,10 +1171,35 @@ def _guard_url(url: str) -> None:
         direct = None
     if direct is not None and _addr_blocked(direct):
         raise ValueError(f"blocked internal target: {host}")
+    return host
+
+
+async def guard_url_async(url: str, timeout: float = 3.0) -> None:
+    """异步版内网闸门：DNS 解析丢线程池，不阻塞事件循环。
+
+    2026-11-27：原来 async 抓取路径里直接调同步 DoH + getaddrinfo，
+    每条订阅至少 1 次、最多 7 次，单次最长 6s；run_update_all 又是串行
+    for，于是「更新全部」期间整个 bot 不响应。
+    """
+    host = _guard_host_checks(url)
     try:
-        infos = _public_resolve(host)
+        infos = await asyncio.wait_for(
+            asyncio.to_thread(_public_resolve_sync, host, timeout), timeout + 1.5
+        )
+    except (asyncio.TimeoutError, OSError):
+        # 公共 DNS 与系统解析都拿不到：交给后续请求去报错，不在这里拦。
+        return
+    for ip in infos:
+        if _addr_blocked(ip):
+            raise ValueError(f"blocked internal target: {host} -> {ip}")
+
+
+def _guard_url(url: str) -> None:
+    """同步版（保留给非 async 调用点；async 路径请用 guard_url_async）。"""
+    host = _guard_host_checks(url)
+    try:
+        infos = _public_resolve_sync(host)
     except OSError:
-        # 公共 DNS 与系统解析都拿不到：目标不可达，交给后续请求去报错，不在这里拦。
         return
     for ip in infos:
         if _addr_blocked(ip):
@@ -1187,7 +1219,7 @@ async def _fetch_subscription_once(url: str, timeout: int, user_agent: str) -> t
         "Accept": "*/*",
     }
     try:
-        _guard_url(url)
+        await guard_url_async(url)
         async with aiohttp.ClientSession() as session:
             # 2026-10-28：手动跟重定向，每一跳都重新过 _guard_url。
             # 交给 aiohttp 自动跟随的话，公网域名 302 到 127.0.0.1 就绕过了内网拦截。
@@ -1204,7 +1236,7 @@ async def _fetch_subscription_once(url: str, timeout: int, user_agent: str) -> t
                     break
                 resp.release()
                 target = str(aiohttp.client.URL(target).join(aiohttp.client.URL(location)))
-                _guard_url(target)
+                await guard_url_async(target)
             else:
                 if resp is not None:
                     resp.release()

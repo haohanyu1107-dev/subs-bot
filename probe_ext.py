@@ -435,9 +435,12 @@ async def run_exit_probe(
         # 内核被 kill 但无人回收，ppid 落到 1 变孤儿，继续占端口吃内存
         # （实测线上累积 3 个 /opt/mihomo-core/probe-py 孤儿）。
         try:
-            subprocess.run(["pkill", "-9", "-f", "mihomo -d /opt/mihomo-core/probe-py"],
-                           capture_output=True, timeout=3)
-        except Exception:
+            # 2026-11-27：pkill 最长 3s，别在事件循环里同步等。
+            await asyncio.to_thread(
+                subprocess.run, ["pkill", "-9", "-f", "mihomo -d /opt/mihomo-core/probe-py"],
+                capture_output=True, timeout=3,
+            )
+        except Exception:  # noqa: BLE001
             pass
         try:
             proc = await asyncio.create_subprocess_exec(

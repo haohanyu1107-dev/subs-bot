@@ -7,9 +7,13 @@ import json
 import logging
 import os
 import re
+import secrets
+import signal
+import sys
 import time
+import traceback
+import zlib
 from contextlib import asynccontextmanager, suppress
-from datetime import datetime
 from typing import Any
 from urllib.parse import quote, quote_plus, urlparse
 import aiohttp
@@ -39,7 +43,7 @@ from telegram.ext import (
     filters,
 )
 from config import (
-    ALLOWED_USER_IDS,
+    ADMIN_IDS,
     AUTO_FLOW_REFRESH,
     AUTO_FLOW_REFRESH_MINUTES,
     BOT_TOKEN,
@@ -88,19 +92,43 @@ from convert import (
 # ── 2026-11-27 模块化：格式化/用量纯函数层切到 subs_format.py ──
 # 这些函数原本就在本文件，切出后行为零改动；这里 star-import 保持所有
 # 旧调用点（render_nodes / *_short_* / detail_text / http_* 等）一行都不用改。
-from subs_format import *  # noqa: F401,F403
+# 2026-11-27：显式导入替代 star-import（按模块 __all__ 生成，行为等价）
+from subs_format import (
+    MANUAL_UNLIMITED,
+    _hints_map,
+    eff_expire,
+    eff_expire_unlimited,
+    eff_total,
+    eff_unlimited,
+    eff_used,
+    flow_hint_text,
+    format_key,
+    hum_gb,
+    normalize_format,
+    remain_traffic_gb,
+    wants_html_picker,
+)
+from subs_short import (
+    _known_format_key,
+    _short_format_rows,
+    _short_pick_html,
+    short_result_markup,
+    short_result_text,
+)
 from subs_format import __all_check__ as _fmt_all_check  # noqa: F401
-from subs_short import *  # noqa: F401,F403
 from subs_short import __all_check__ as _short_all_check  # noqa: F401
+if (_fmt_all_check, _short_all_check) != ("subs_format/v1", "subs_short/v1"):
+    raise RuntimeError(
+        f"模块版本不匹配：subs_format={_fmt_all_check} subs_short={_short_all_check}"
+    )
 import subs_auto as SA  # 自动刷新组（2026-11-27 切出）
-from subs_auto import auto_panel_view, cmd_auto_from_callback  # noqa: F401
+from subs_auto import auto_panel_view  # noqa: F401
 import subs_share as SS  # 分享组（2026-11-27 切出）
 from subs_share import format_split_share_content  # noqa: F401
 import subs_route as SR  # 开关面板组（2026-11-27 切出）
 from subs_route import anytls_panel_text  # noqa: F401
 import subs_guard as SG  # 守卫/回收站组（2026-11-27 切出）
 import subs_admin as SAD  # 规则/更新/聚合组（2026-11-27 切出）
-import subs_list as SL  # 列表渲染/手动解析组（2026-11-27 切出）
 from db import Store, nodes_of
 import adblock_ext as AB
 import routing_ext as RT
@@ -128,11 +156,11 @@ logging.getLogger("httpcore").setLevel(logging.WARNING)
 log = logging.getLogger("subs-bot")
 store = Store()
 
+import subs_list
 from subs_list import (  # noqa: F401
     format_label, format_picker, format_platform_picker, aggregate_picker,
-    aggregate_platform_picker, progress_bar, sort_key_remain, manual_badge,
-    parse_size_to_gb, parse_flow_input, parse_expire_input, _expire_display,
-    parse_auto_interval, expire_line, _manual_flow_desc, list_button_label,
+    sort_key_remain, parse_flow_input, parse_expire_input,
+    parse_auto_interval, expire_line, _manual_flow_desc,
     sub_summary_line, detail_text, detail_keyboard, list_keyboard,
     pretty_host_name, looks_like_host_name,
 )
@@ -340,18 +368,57 @@ HELP_TEXT = (
     "/path clear - 清空全部\n\n"
     "发送数字编号可查看订阅详情。"
 )
+# 2026-11-27：交互状态机统一入口。原来 11 处直接写 user_data["await"]，
+# 既没有 TTL，也不在导航时清理 —— 用户点「返回」后再随手发句话就被当成输入值。
+AWAIT_TTL = 300  # 秒
+
+
+def set_await(ud, kind: str) -> None:
+    if ud is None:
+        return
+    ud["await"] = kind
+    ud["await_at"] = int(time.time())
+
+
+def clear_await(ud) -> None:
+    if not ud:
+        return
+    ud.pop("await", None)
+    ud.pop("await_at", None)
+
+
+def take_await(ud):
+    """取等待中的输入类型；超过 AWAIT_TTL 视为过期并清掉。"""
+    if not ud:
+        return None
+    kind = ud.get("await")
+    if not kind:
+        return None
+    at = int(ud.get("await_at") or 0)
+    if not at:
+        ud["await_at"] = int(time.time())  # 兼容没有时间戳的旧状态
+        return kind
+    if time.time() - at > AWAIT_TTL:
+        clear_await(ud)
+        return None
+    return kind
+
+
 def allowed(user_id: int | None) -> bool:
-    # 管理员（ALLOWED_USER_IDS）天然放行；其余看数据库里是否已获授权。
+    # 2026-11-27 fail-closed：原来「ALLOWED_USER_IDS 为空 → 返回 True」，
+    # 漏配一次环境变量就等于把 bot 开放给全网（还能自助审批）。
+    # 现在只认两类人：管理员（ADMIN_IDS）与库里已审批的（APPROVED_IDS）。
     # APPROVED_IDS 是 auth_users 表的内存镜像，启动时加载、审批时同步更新，
     # 这样 allowed() 保持同步调用（它被几十处业务代码依赖），无需改成 async。
-    return bool(user_id) and (
-        not ALLOWED_USER_IDS
-        or int(user_id) in ALLOWED_USER_IDS
-        or int(user_id) in APPROVED_IDS
-    )
+    if not user_id:
+        return False
+    uid = int(user_id)
+    return uid in ADMIN_IDS or uid in APPROVED_IDS
+
+
 def is_admin(user_id: int | None) -> bool:
     """只有环境变量里指定的管理员能审批授权。"""
-    return bool(user_id) and (not ALLOWED_USER_IDS or int(user_id) in ALLOWED_USER_IDS)
+    return bool(user_id) and int(user_id) in ADMIN_IDS
 async def reload_approved() -> None:
     """把数据库里已授权的用户同步到内存镜像（启动时 + 每次审批后调用）。"""
     try:
@@ -1631,10 +1698,14 @@ async def cmd_inline_sort(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             return
         if context.user_data is not None:
             context.user_data["sort_mode"] = args
+        # 2026-11-27：原来只写 user_data，而 render_list 读的是 DB —— /i 改了排序，
+        # 列表永远没反应。现在与 /sort 一样落到 DB（单一事实源）。
+        with suppress(Exception):
+            await store.set_feature_setting(update.effective_user.id, "sort_mode", args)
         await update.effective_message.reply_text(f"✅ 内联排序已切换为：{args}", reply_markup=MAIN_KB)
         return
     if context.user_data is not None:
-        context.user_data["await"] = "inline_sort"
+        set_await(context.user_data, "inline_sort")
     current = (context.user_data or {}).get("sort_mode", "默认")
     await update.effective_message.reply_text(
         f"当前排序：{current}\n请发送新的排序方式（默认 / 流量 / 到期 / 名称）。",
@@ -1644,7 +1715,7 @@ async def cmd_api_test(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if await deny(update):
         return
     if context.user_data is not None:
-        context.user_data["await"] = "api_test"
+        set_await(context.user_data, "api_test")
     await update.effective_message.reply_text(
         "🧪 API 批量测试\n请发送要测试的 API 地址和 Key，每行一组：\n地址|Key",
         reply_markup=MAIN_KB,
@@ -1667,7 +1738,7 @@ async def cmd_rule(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         )
         return
     if context.user_data is not None:
-        context.user_data["await"] = "rule_sub"
+        set_await(context.user_data, "rule_sub")
     await update.effective_message.reply_html(
         _rule_help()
         + "\n\n请先发送要配置的订阅编号，例如：<code>1</code>",
@@ -1731,7 +1802,8 @@ async def _exit_run_and_send(edit_fn, sub_id: int, sub_name: str,
             return
         log.warning("rich table send failed sub=%s, fallback to web page", sub_id)
     # 首选网页版：HTML 表格才有真正的横向滚动（Telegram 里 <pre> 只会折行、图片会被缩放）
-    code = f"py{sub_id}"
+    # 2026-11-27 P0-2：原来是 py{sub_id}，可枚举；换成 72bit 随机串。
+    code = "p" + secrets.token_urlsafe(9)
     if PP.remember_page(code, sub_name, data, cached_at) and bot is not None and chat_id:
         base = str(PUBLIC_BASE_URL or "").rstrip("/")
         if base:
@@ -1765,7 +1837,8 @@ async def _exit_run_and_send(edit_fn, sub_id: int, sub_name: str,
             except Exception:
                 pass
     # 次选：图片表格
-    files, head_lines = PI.render_probe_images(sub_name, data, cached_at)
+    # 2026-11-27：5 页 PNG、每页最长 20s，同步跑会把整个 bot 卡住。
+    files, head_lines = await asyncio.to_thread(PI.render_probe_images, sub_name, data, cached_at)
     if files and bot is not None and chat_id:
         sent_all = True
         for idx, path in enumerate(files):
@@ -2279,7 +2352,7 @@ async def cmd_token(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             )
             return
         if context.user_data is not None:
-            context.user_data["await"] = "token_sub"
+            set_await(context.user_data, "token_sub")
         lines = ["🔑 <b>重置订阅令牌</b>", "请选择订阅编号：", ""]
         for index, sub in enumerate(subs[:30], start=1):
             lines.append(f"{index}. {html.escape(str(sub['name']))}")
@@ -2656,12 +2729,17 @@ async def http_collect(request: web.Request) -> web.Response:
     # Surfboard 的 #!MANAGED-CONFIG 必须写「本机可访问的地址」，否则客户端
     # 拿它去更新会失败 —— 这里用不带 kind 后缀的 /collect/<uid>/surfboard
     # 2026-11-22：优先 Sub-Store 引擎渲染，失败降级本地（同 http_sub）。
-    body = await render_via_engine(nodes, kind, f"{PUBLIC_BASE_URL}{request.path}") or \
-        render_nodes(nodes, kind, f"{PUBLIC_BASE_URL}{request.path}")
-    # ⚠️ 顺序决定规则优先级：分流先注入、去广告后注入 → 去广告排最前。
-    #    反过来会让国内广告域（也在 route-cn 名单里）先命中直连，广告拦不住。
-    body = apply_route(body, kind, await route_mode_of(user_id))
-    body = apply_ad(body, kind, await ad_mode_of(user_id))
+    _route_mode = await route_mode_of(user_id)
+    _ad_mode = await ad_mode_of(user_id)
+    _base_url = f"{PUBLIC_BASE_URL}{request.path}"
+    body = await render_via_engine(nodes, kind, _base_url)
+    if body:
+        body = await asyncio.to_thread(_inject_only, body, kind, _route_mode, _ad_mode)
+    else:
+        # ⚠️ 顺序决定规则优先级：分流先注入、去广告后注入 → 去广告排最前。
+        body = await asyncio.to_thread(
+            _render_and_inject, nodes, kind, _base_url, _route_mode, _ad_mode
+        )
     content_type = "application/json" if kind == "singbox" else (
         "text/yaml" if kind == "clash" else "text/plain"
     )
@@ -2811,7 +2889,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if not text:
         return
     # ── 交互状态机 ─────────────────────────────────
-    state = context.user_data.get("await") if context.user_data else None
+    state = take_await(context.user_data)
     # ReplyKeyboard 菜单按钮优先级最高：点击菜单时取消正在等待的输入。
     menu_texts = MENU_TEXTS
     if state and text in menu_texts and context.user_data is not None:
@@ -2933,7 +3011,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         subs = await store.list_subs(user_id)
         idx = next((i for i, s in enumerate(subs, 1) if int(s["id"]) == sub_id), sub_id)
         await update.effective_message.reply_html(
-            f"✅ <b>流量已设定</b>\n\n" + detail_text(updated, idx, nodes),
+            "✅ <b>流量已设定</b>\n\n" + detail_text(updated, idx, nodes),
             reply_markup=detail_keyboard(sub_id, page, len(nodes)),
             disable_web_page_preview=True,
         )
@@ -2959,7 +3037,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         subs = await store.list_subs(user_id)
         idx = next((i for i, s in enumerate(subs, 1) if int(s["id"]) == sub_id), sub_id)
         await update.effective_message.reply_html(
-            f"✅ <b>到期时间已设定</b>\n\n" + detail_text(updated, idx, nodes),
+            "✅ <b>到期时间已设定</b>\n\n" + detail_text(updated, idx, nodes),
             reply_markup=detail_keyboard(sub_id, page, len(nodes)),
             disable_web_page_preview=True,
         )
@@ -3112,7 +3190,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             return
         sub_id = int(sub["id"])
         context.user_data["rule_sub_id"] = sub_id
-        context.user_data["await"] = "rule_edit"
+        set_await(context.user_data, "rule_edit")
         await update.effective_message.reply_html(
             f"⚙️ 正在编辑「<b>{html.escape(str(sub['name']))}</b>」的规则。\n\n"
             + _rule_help()
@@ -3348,7 +3426,6 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await status.edit_text("文件读取失败，请稍后重试。")
         return
     user_id = update.effective_user.id
-    existing_urls = {sub["url"] for sub in await store.list_subs(user_id, with_nodes=False)}
     parsed_nodes = parse_nodes_from_text(text)
     structured = bool(parsed_nodes and ("proxies:" in text or "outbounds" in text))
     created: list[tuple[str, int]] = []
@@ -3430,7 +3507,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
          InlineKeyboardButton("🏠 主菜单", callback_data="list:home")],
     ]), parse_mode=ParseMode.HTML)
 async def _auth_notify_admins(context: ContextTypes.DEFAULT_TYPE, text: str, kb=None) -> None:
-    for admin_id in sorted(ALLOWED_USER_IDS):
+    for admin_id in sorted(ADMIN_IDS):
         try:
             await context.bot.send_message(
                 chat_id=admin_id, text=text, parse_mode=ParseMode.HTML,
@@ -3592,7 +3669,9 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     try:
         return await _on_callback_impl(update, context)
     except (ValueError, IndexError, KeyError) as exc:
-        log.warning("回调参数异常: %s: %s", type(exc).__name__, exc)
+        _bad = getattr(getattr(update, "callback_query", None), "data", "") or ""
+        log.warning("回调参数异常 [%s] %s: %s | data=%s",
+                    err_code(exc), type(exc).__name__, exc, str(_bad)[:80])
         q = update.callback_query
         if q is not None:
             with suppress(Exception):
@@ -3604,6 +3683,10 @@ async def _on_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         return
     data = q.data or ""
     user_id = update.effective_user.id if update.effective_user else 0
+    # 2026-11-27：导航类回调一律取消等待中的输入。用户点「返回/列表/详情」后
+    # 随手发的一句话，不该再被当成上一个面板要的流量/名称。
+    if data == "list:home" or data.startswith(("list:page:", "sub:open:", "sub:back:", "sub:exit", "collect:home")):
+        clear_await(context.user_data)
     # ── 规则 / 更新 / 聚合（2026-11-27 切到 subs_admin）──
     if (data.startswith("rule:") or data.startswith("cnretest:")
             or data.startswith("upd:") or data.startswith("deadnodes:")
@@ -3652,12 +3735,12 @@ async def _on_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         return
     if data == "list:jump":
         if context.user_data is not None:
-            context.user_data["await"] = "list_jump"
+            set_await(context.user_data, "list_jump")
         await q.message.reply_text("🔢 请输入要跳转的页码数字（如 2）。")
         return
     if data == "path:add":
         if context.user_data is not None:
-            context.user_data["await"] = "path_add"
+            set_await(context.user_data, "path_add")
         await q.message.reply_text(PATH_ADD_PROMPT)
         return
     if data.startswith("path:delete:"):
@@ -3774,7 +3857,7 @@ async def _on_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             return
         if context.user_data is None:
             context.user_data = {}
-        context.user_data["await"] = "sub_editurl"
+        set_await(context.user_data, "sub_editurl")
         context.user_data["editurl_sub_id"] = sub_id
         context.user_data["editurl_page"] = page
         with suppress(Exception):
@@ -3852,6 +3935,16 @@ async def _on_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     if data.startswith("sub:exittext:"):
         sid_raw = data.split(":")[-1]
         sid = int(sid_raw) if sid_raw.isdigit() else 0
+        # 2026-11-27 P0-3：补归属校验（内联键盘可被转发，缓存键只有 sub_id）。
+        if sid > 0:
+            if not await store.get_sub(user_id, sid):
+                await q.answer("找不到这条订阅", show_alert=True)
+                return
+        else:
+            _subs = await store.list_subs(user_id)
+            if not any(str(x.get("url") or "").startswith("collect://") for x in _subs):
+                await q.answer("找不到合集", show_alert=True)
+                return
         hit = _EXIT_CACHE.get(sid)
         if not hit:
             await q.answer("探测结果已过期，请重新探测", show_alert=True)
@@ -4287,7 +4380,7 @@ async def _on_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             await q.edit_message_text("订阅不存在")
             return
         if context.user_data is not None:
-            context.user_data["await"] = "sub_rename"
+            set_await(context.user_data, "sub_rename")
             context.user_data["rename_sub_id"] = sub_id
             context.user_data["rename_page"] = page
         await q.message.reply_text(
@@ -4320,7 +4413,7 @@ async def _on_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             reply_markup=kb,
         )
         if context.user_data is not None:
-            context.user_data["await"] = "sub_setflow"
+            set_await(context.user_data, "sub_setflow")
             context.user_data["setflow_sub_id"] = sub_id
             context.user_data["setflow_page"] = page
         return
@@ -4372,7 +4465,7 @@ async def _on_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             reply_markup=kb,
         )
         if context.user_data is not None:
-            context.user_data["await"] = "sub_setexp"
+            set_await(context.user_data, "sub_setexp")
             context.user_data["setexp_sub_id"] = sub_id
             context.user_data["setexp_page"] = page
         return
@@ -4791,7 +4884,6 @@ def render_nodes(nodes: list[dict[str, Any]], kind: str, self_url: str = "") -> 
     return ensure_self_direct(to_clash(nodes), kind)
 async def render_sub_content(user_id: int, sub: dict[str, Any], kind: str) -> str:
     """Render one subscription in the requested format (mirrors http_sub)."""
-    _gen = _CACHE_GEN  # [2026-11-27 P0#3] 记下渲染开始时的代次
     maps = {m["node_name"]: m["remark"] for m in await store.list_path_maps(user_id)}
     if is_collect_sub(sub):
         nodes = await collect_nodes(user_id)
@@ -4860,6 +4952,25 @@ def sub_meta_headers(sub: dict[str, Any], fmt: str) -> dict[str, str]:
     if parts:
         headers["subscription-userinfo"] = "; ".join(parts)
     return headers
+def _render_and_inject(nodes: list[dict[str, Any]], kind: str, base_url: str,
+                       route_mode: str, ad_mode: str) -> str:
+    """纯 CPU：渲染 + 分流 + 去广告。只在 to_thread 里调用。
+
+    2026-11-27：原来这三步直接写在 request handler 里。1295 个节点的 clash
+    配置渲染约 220ms，客户端刷一遍格式矩阵 = 事件循环被占约 2s，期间 bot
+    轮询与其它人的下载全部排队。
+    """
+    body = render_nodes(nodes, kind, base_url)
+    body = apply_route(body, kind, route_mode)
+    return apply_ad(body, kind, ad_mode)
+
+
+def _inject_only(body: str, kind: str, route_mode: str, ad_mode: str) -> str:
+    """引擎渲染成功时只需规则注入（同样是 CPU 活，同样别占循环）。"""
+    body = apply_route(body, kind, route_mode)
+    return apply_ad(body, kind, ad_mode)
+
+
 async def http_sub(request: web.Request) -> web.Response:
     token = request.match_info["token"]
     kind = request.match_info.get("kind", "").lower()
@@ -4904,12 +5015,17 @@ async def http_sub(request: web.Request) -> web.Response:
             nodes = apply_path_maps(await nodes_with_rules(user_id, sub), maps)
     nodes = filter_anytls(nodes, await anytls_mode_of(user_id))
     # 2026-11-22：优先 Sub-Store 引擎渲染，失败降级本地（同 http_agg）。
-    body = await render_via_engine(nodes, kind, f"{PUBLIC_BASE_URL}{request.path}") or \
-        render_nodes(nodes, kind, f"{PUBLIC_BASE_URL}{request.path}")
-    # ⚠️ 顺序决定规则优先级：分流先注入、去广告后注入 → 去广告排最前。
-    #    反过来会让国内广告域（也在 route-cn 名单里）先命中直连，广告拦不住。
-    body = apply_route(body, kind, await route_mode_of(user_id))
-    body = apply_ad(body, kind, await ad_mode_of(user_id))
+    _route_mode = await route_mode_of(user_id)
+    _ad_mode = await ad_mode_of(user_id)
+    _base_url = f"{PUBLIC_BASE_URL}{request.path}"
+    body = await render_via_engine(nodes, kind, _base_url)
+    if body:
+        body = await asyncio.to_thread(_inject_only, body, kind, _route_mode, _ad_mode)
+    else:
+        # ⚠️ 顺序决定规则优先级：分流先注入、去广告后注入 → 去广告排最前。
+        body = await asyncio.to_thread(
+            _render_and_inject, nodes, kind, _base_url, _route_mode, _ad_mode
+        )
     content_type = "application/json" if kind == "singbox" else (
         "text/yaml" if kind == "clash" else "text/plain"
     )
@@ -4936,6 +5052,9 @@ AGG_NODE_LIMIT = 2000
 # 超过这个节点数的订阅，点击格式按钮时跳过"能否产出内容"的预检，
 # 避免在回调里做一次全量转换。
 FORMAT_PRECHECK_LIMIT = 5000
+_BACKGROUND_TASKS: set[asyncio.Task] = set()
+
+
 async def http_agg(request: web.Request) -> web.Response:
     # SEC-02：路径携带 per-user token 而非 TG 数字 ID；无效 token 一律 404（不泄露存在性）
     user_id = await store.user_id_by_agg_token(request.match_info.get("token", ""))
@@ -4962,7 +5081,11 @@ async def http_agg(request: web.Request) -> web.Response:
         if now - ts <= _AGG_CACHE_STALE:
             # 过期但还在宽限内：先回旧内容，后台刷新
             if cache_key not in _AGG_REFRESHING:
-                asyncio.create_task(_refresh_agg_cache(user_id, kind))
+                # 2026-11-27：不保引用的话事件循环只持弱引用，任务可能被 GC
+                # 掉（刷新做到一半消失，缓存一直是 stale）。
+                _t = asyncio.create_task(_refresh_agg_cache(user_id, kind))
+                _BACKGROUND_TASKS.add(_t)
+                _t.add_done_callback(_BACKGROUND_TASKS.discard)
             response_headers = dict(headers)
             response_headers["x-aggregate-cache"] = "stale"
             return web.Response(text=body, content_type=content_type, headers=response_headers)
@@ -4987,12 +5110,17 @@ async def http_agg(request: web.Request) -> web.Response:
         headers["X-Node-Truncated"] = f"true; limit={AGG_NODE_LIMIT}"
     # 2026-11-22：优先 Sub-Store 引擎渲染（clash/surge/loon/qx/surfboard），
     # 引擎不可用或超时自动降级回本地 render_nodes()（兜底 100% 存在）。
-    body = await render_via_engine(nodes, kind, f"{PUBLIC_BASE_URL}{request.path}") or \
-        render_nodes(nodes, kind, f"{PUBLIC_BASE_URL}{request.path}")
-    # ⚠️ 顺序决定规则优先级：分流先注入、去广告后注入 → 去广告排最前。
-    #    反过来会让国内广告域（也在 route-cn 名单里）先命中直连，广告拦不住。
-    body = apply_route(body, kind, await route_mode_of(user_id))
-    body = apply_ad(body, kind, await ad_mode_of(user_id))
+    _route_mode = await route_mode_of(user_id)
+    _ad_mode = await ad_mode_of(user_id)
+    _base_url = f"{PUBLIC_BASE_URL}{request.path}"
+    body = await render_via_engine(nodes, kind, _base_url)
+    if body:
+        body = await asyncio.to_thread(_inject_only, body, kind, _route_mode, _ad_mode)
+    else:
+        # ⚠️ 顺序决定规则优先级：分流先注入、去广告后注入 → 去广告排最前。
+        body = await asyncio.to_thread(
+            _render_and_inject, nodes, kind, _base_url, _route_mode, _ad_mode
+        )
     content_type = "application/json" if kind == "singbox" else (
         "text/yaml" if kind == "clash" else "text/plain"
     )
@@ -5013,12 +5141,15 @@ async def _refresh_agg_cache(user_id: int, kind: str) -> None:
     _AGG_REFRESHING.add(key)
     try:
         url = f"http://127.0.0.1:{HTTP_PORT}/agg/{await store.get_or_create_agg_token(user_id)}/{quote(kind, safe='')}"
-        timeout = aiohttp.ClientTimeout(total=180)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.get(url, headers={"X-Aggregate-Warm": os.environ.get("AGG_WARM_TOKEN", "1")}) as resp:
-                await resp.read()
-                if resp.status >= 400:
-                    log.warning("聚合缓存预热失败: user=%s kind=%s status=%s", user_id, kind, resp.status)
+        # 2026-11-27：改用进程级 shared_http，别每次预热都新建一个连接池。
+        session = await shared_http()
+        async with session.get(
+            url, headers={"X-Aggregate-Warm": os.environ.get("AGG_WARM_TOKEN", "1")},
+            timeout=aiohttp.ClientTimeout(total=180),
+        ) as resp:
+            await resp.read()
+            if resp.status >= 400:
+                log.warning("聚合缓存预热失败: user=%s kind=%s status=%s", user_id, kind, resp.status)
     except Exception as exc:  # noqa: BLE001
         log.warning("聚合缓存预热失败: user=%s kind=%s %s", user_id, kind, exc)
     finally:
@@ -5406,7 +5537,6 @@ async def on_inline_query(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             if content_lower in s_name_lower or s_name_lower in content_lower:
                 if not any(c[1]["id"] == s["id"] for c in candidate_subs):
                     candidate_subs.append((i, s))
-        bot_username = get_bot_username(context.bot)
         # 为每一个匹配到的订阅生成一个专属私密分享卡片 (最多前 5 个最匹配的)
         target_hint = f" | 指定: {target_user_id}" if target_user_id else ""
         for display_idx, sub in candidate_subs[:5]:
@@ -5677,12 +5807,19 @@ async def run_weekly_metadata_updates(app: Application, now: float) -> None:
         async def refresh_one(sub):
             async with semaphore:
                 return await refresh_sub(user_id, sub, rename=True)
-        await asyncio.gather(*(refresh_one(sub) for sub in remote))
+        # 2026-11-27：return_exceptions —— 单个订阅炸掉不该中止这个用户的整批刷新。
+        await asyncio.gather(*(refresh_one(sub) for sub in remote), return_exceptions=True)
         current = await store.list_subs(user_id)
         text, keyboard = weekly_update_notice(current, len(remote))
-        await app.bot.send_message(chat_id=user_id, text=text, parse_mode=ParseMode.HTML,
-                                   reply_markup=keyboard, disable_web_page_preview=True)
-        await store.set_feature_setting(user_id, "auto_metadata_completed_at", str(int(time.time())))
+        # 通知发不出去（拉黑/退群）只记日志；completed_at 必须无条件推进，
+        # 否则每周都会重新撞这一个人，把后面的用户全部饿死。
+        try:
+            await app.bot.send_message(chat_id=user_id, text=text, parse_mode=ParseMode.HTML,
+                                       reply_markup=keyboard, disable_web_page_preview=True)
+        except Exception as exc:  # noqa: BLE001
+            log.info("周更通知发送失败（user=%s）：%s", user_id, exc)
+        finally:
+            await store.set_feature_setting(user_id, "auto_metadata_completed_at", str(int(time.time())))
 async def auto_refresh_loop(app: Application) -> None:
     """Refresh all subscriptions' metadata and notify opted-in changes."""
     while True:
@@ -5762,29 +5899,106 @@ def _is_not_modified(exc: BaseException) -> bool:
     Node 版 bot 侧一直是这么处理的（benign message），这里对齐。
     """
     return "message is not modified" in str(exc).lower()
+# ────────── 故障可观测性（2026-11-27）──────────
+# 用户看到的「⚠️ 操作失败」以前不带任何可追踪信息：截图发过来也对不上日志行。
+# 现在每次故障算一个稳定错误码（同一类型 + 同一消息 → 同一码，重启不变）：
+# 日志带码、用户提示带码、首条推给管理员（同码 10 分钟一次，进程内最多 30 条，
+# 避免一个高频故障把管理员私聊刷爆）。
+_ERR_LAST_SEEN: dict[str, float] = {}
+_ERR_NOTIFY_WINDOW = 600.0
+_ERR_NOTIFY_BUDGET = [30]
+
+
+def err_code(err: BaseException) -> str:
+    """稳定错误码 E-XXXXXX：同类型同消息恒等，方便用户报码、运维 grep。"""
+    sig = f"{type(err).__name__}|{err}"[:400]
+    return "E-%06X" % (zlib.crc32(sig.encode("utf-8", "replace")) & 0xFFFFFF)
+
+
+async def _report_error(context: ContextTypes.DEFAULT_TYPE, update: object, err: BaseException) -> str:
+    """记录错误码并按节流推送给管理员，返回错误码供用户提示使用。"""
+    code = err_code(err)
+    now = time.time()
+    user_id = 0
+    payload = ""
+    with suppress(Exception):
+        if update is not None:
+            if update.effective_user is not None:
+                user_id = int(update.effective_user.id)
+            q = getattr(update, "callback_query", None)
+            if q is not None and q.data:
+                payload = str(q.data)[:80]
+            elif update.effective_message is not None and update.effective_message.text:
+                payload = str(update.effective_message.text)[:80]
+    last = _ERR_LAST_SEEN.get(code)
+    _ERR_LAST_SEEN[code] = now
+    if len(_ERR_LAST_SEEN) > 500:     # 长期运行防字典膨胀
+        for k, ts in list(_ERR_LAST_SEEN.items()):
+            if now - ts > 86400:
+                _ERR_LAST_SEEN.pop(k, None)
+    if last is not None and now - last < _ERR_NOTIFY_WINDOW:
+        return code
+    if _ERR_NOTIFY_BUDGET[0] <= 0:
+        return code
+    _ERR_NOTIFY_BUDGET[0] -= 1
+    tb = "".join(traceback.format_exception(type(err), err, err.__traceback__))
+    text = (
+        f"🐞 <b>运行错误</b> <code>{code}</code>\n"
+        f"<b>{html.escape(type(err).__name__)}</b>: {html.escape(str(err))[:300]}\n"
+        f"用户 <code>{user_id}</code> · 载荷 <code>{html.escape(payload)}</code>\n"
+        f"<pre>{html.escape(tb[-1500:])}</pre>"
+    )
+    with suppress(Exception):
+        await _auth_notify_admins(context, text)
+    return code
+
+
 async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Surface handler failures instead of swallowing them.
     Before this existed, any exception inside a handler vanished: the log
     stayed clean and the user just saw a button that did nothing.
+    2026-11-27：加错误码 + 管理员推送，用户报「操作失败」时能直接定位到行。
     """
     err = context.error
     if _is_not_modified(err):
         log.debug("忽略 not-modified（内容无变化）: %s", err)
         return
-    log.error("处理更新时出错: %s: %s", type(err).__name__, err, exc_info=err)
+    code = await _report_error(context, update, err)
+    log.error("处理更新时出错 [%s] %s: %s", code, type(err).__name__, err, exc_info=err)
     msg = None
     if isinstance(update, Update):
         msg = update.effective_message
     if msg is None:
         return
     with suppress(Exception):
-        await msg.reply_text("⚠️ 操作失败，请稍后重试。若反复出现请把这条消息发给管理员。")
+        await msg.reply_text(
+            f"⚠️ 操作失败，请稍后重试。（错误码 {code}）若反复出现请把这条消息发给管理员。"
+        )
 # ────────── 订阅访问守卫（/lock）──────────
 async def cmd_lock(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if await deny(update):
         return
     text, kb = await guardx.panel(update.effective_user.id)
     await update.effective_message.reply_html(text, reply_markup=kb)
+# ────────── 拆分模块依赖自检（2026-11-27）──────────
+# 六个被切出的模块用 `_b.<name>` 惰性向 bot 顶层借符号。少一个，程序照样启动，
+# 直到用户点到那个按钮才 NameError —— 用户看到的永远是「⚠️ 操作失败」。
+# 这里把清单显式化，并在导入时就校验：宁可不启动，也不要让用户替我们发现。
+def _verify_module_deps(mods: Any = None) -> None:
+    targets = tuple(mods) if mods is not None else (SA, SR, SG, SAD, SS, subs_list)
+    here = sys.modules[__name__]
+    missing: list[str] = []
+    for mod in targets:
+        for name in getattr(mod, "REQUIRES_BOT", ()):
+            if not hasattr(here, name):
+                missing.append(f"{getattr(mod, '__name__', type(mod).__name__)}.{name}")
+    if missing:
+        raise RuntimeError("拆分模块依赖缺失（会导致用户侧「操作失败」）: " + ", ".join(sorted(missing)))
+
+
+_verify_module_deps()
+
+
 def build_app() -> Application:
     app = Application.builder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", cmd_start))
@@ -5852,7 +6066,15 @@ async def amain() -> None:
         check_command_table(app)
         # 加载授权名单（auth_users 表 → 内存镜像，供同步的 allowed() 使用）
         await reload_approved()
-        log.info("授权名单已加载：%d 人", len(APPROVED_IDS))
+        log.info("授权名单已加载：%d 人（管理员 %d 人）", len(APPROVED_IDS), len(ADMIN_IDS))
+        # 2026-11-27：fail-closed 的最后一道闸。既没管理员也没已审批用户时，
+        # allowed() 对所有人返回 False，deny() 会给申请页但没人能批 ——
+        # 与其线上静默变成「谁都不能用」，不如启动即失败并在 journal 里说清原因。
+        if not ADMIN_IDS and not APPROVED_IDS:
+            raise RuntimeError(
+                "拒绝启动：ADMIN_IDS/ALLOWED_USER_IDS 为空，且库里没有任何已审批用户。"
+                "请先在 .env 配置管理员 Telegram user id。"
+            )
         refresh_task = asyncio.create_task(auto_refresh_loop(app))
         warm_task = asyncio.create_task(aggregate_warm_loop())
         # 启动后从官方自动校准真实 Bot Username，彻底杜绝跳错频道
@@ -5864,9 +6086,15 @@ async def amain() -> None:
         except Exception as e:
             log.warning("Failed to calibrate bot username from API: %s", e)
         await app.updater.start_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
-        # run forever
-        while True:
-            await asyncio.sleep(3600)
+        # 2026-11-27：systemd stop/restart 会发 SIGTERM，原来没有 handler，
+        # asyncio.run 被直接打断，finally 里的 updater.stop / store.close 都不执行。
+        stop_event = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        for _sig in (signal.SIGTERM, signal.SIGINT):
+            with suppress(NotImplementedError, RuntimeError):
+                loop.add_signal_handler(_sig, stop_event.set)
+        await stop_event.wait()
+        log.info("收到停机信号，开始优雅退出…")
     finally:
         if refresh_task is not None:
             refresh_task.cancel()
@@ -5876,6 +6104,9 @@ async def amain() -> None:
             warm_task.cancel()
             with suppress(asyncio.CancelledError):
                 await warm_task
+        # 2026-11-27：updater.stop() 原来缩进在上面那个 if 里，warm_task 正常时
+        # 根本停不了轮询；store.close() 则从来没有调用过（连接池/线程不收）。
+        with suppress(Exception):
             await app.updater.stop()
         with suppress(Exception):
             await app.stop()
@@ -5883,6 +6114,8 @@ async def amain() -> None:
             await app.shutdown()
         with suppress(Exception):
             await close_shared_http()
+        with suppress(Exception):
+            await store.close()
         with suppress(Exception):
             await runner.cleanup()
 if __name__ == "__main__":

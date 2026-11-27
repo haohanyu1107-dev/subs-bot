@@ -16,6 +16,12 @@ from telegram.ext import ContextTypes
 import adblock_ext as AB
 import routing_ext as RT
 
+# bot 顶层依赖（启动自检用）。
+REQUIRES_BOT = (
+    "invalidate_sub_cache",
+    "store",
+)
+
 _DEPS: dict = {}
 
 
@@ -25,7 +31,8 @@ def set_deps(**kw: Any) -> None:
 
 def _store():
     if "store" not in _DEPS:
-        import bot as _b
+        import _botmod
+        _b = _botmod.bot_module()
         _DEPS["store"] = _b.store
     return _DEPS["store"]
 
@@ -33,7 +40,8 @@ def _store():
 def _invalidate(kind: str) -> None:
     fn = _DEPS.get("invalidate")
     if fn is None:
-        import bot as _b
+        import _botmod
+        _b = _botmod.bot_module()
         fn = _b.invalidate_sub_cache
     fn(kind)
 

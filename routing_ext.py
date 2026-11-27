@@ -460,7 +460,6 @@ def _host_of(url: str) -> str:
 # ── 注入：Clash 系 ──
 def _inject_clash(body: str) -> str:
     try:
-        import yaml
         data = yaml_load(body)
     except Exception:  # noqa: BLE001
         return body
@@ -769,7 +768,6 @@ def _inject_egern(body: str, host: str) -> str:
     由 Repcz/EgernRules 从 blackmatrix7 自动转换，以及 VPSDance 直接产出。
     """
     try:
-        import yaml
         data = yaml_load(body)
     except Exception:  # noqa: BLE001
         return body
@@ -886,7 +884,6 @@ def _surge_add_groups(body: str) -> str:
     for g in region_groups:
         add_lines.append(f"{reg_name(g)} = url-test, {', '.join(g['nodes'])}, url = http://www.gstatic.com/generate_204, interval = 300, tolerance = 50")
 
-    refs = [upstream, "DIRECT"]
     ai_refs = [upstream] + [reg_name(g) for g in region_groups if g["key"] not in AI_BLOCKED_REGIONS] + ["DIRECT"]
     other_refs = [upstream] + [reg_name(g) for g in region_groups] + ["DIRECT"]
     for gn in ROUTE_GROUP_NAMES:

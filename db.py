@@ -7,7 +7,7 @@ from functools import partial
 import json
 import secrets
 import time
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator
 
 import aiosqlite
@@ -246,9 +246,17 @@ class Store:
         return db
 
     async def _acquire(self) -> aiosqlite.Connection:
-        pool = self._pool
+        pool = self.__dict__.get("_pool") or []
         if pool:
-            return pool.pop()
+            db = pool.pop()
+            # 池里的连接可能已被 SQLite 关闭（磁盘满、WAL 损坏），丢掉重开。
+            try:
+                await db.execute("SELECT 1")
+                return db
+            except Exception:  # noqa: BLE001
+                self._conns.discard(db)
+                with suppress(Exception):
+                    await db.close()
         return await self._new_connection()
 
     async def _release(self, db: aiosqlite.Connection) -> None:
@@ -262,18 +270,26 @@ class Store:
             with suppress(Exception):
                 await db.close()
             return
-        pool = self._pool
+        pool = self.__dict__.setdefault("_pool", [])
         if len(pool) < self.POOL_SIZE:
             pool.append(db)
         else:
+            self._conns.discard(db)
             with suppress(Exception):
                 await db.close()
 
     async def close(self) -> None:
-        """关掉池里的空闲连接（进程退出时调用，可重复调用）。"""
-        pool = self.__dict__.pop("_pool", [])
-        for db in pool:
-            self._conns.discard(db)
+        """关掉所有连接（进程退出时调用，可重复调用）。
+
+        2026-11-27：原来只 pop 池里的空闲连接，`_conns` 里借出没还的、
+        以及 pop 之后池对象消失都会留下问题（下次 _acquire 直接 AttributeError）。
+        现在按 _conns 全量关、池对象重置为空列表、信号量一起丢掉。
+        """
+        conns = list(self._conns)
+        self._conns.clear()
+        self.__dict__["_pool"] = []
+        self.__dict__.pop("_pool_sem", None)
+        for db in conns:
             with suppress(Exception):
                 await db.close()
 
@@ -281,11 +297,18 @@ class Store:
     async def connection(self) -> AsyncIterator[aiosqlite.Connection]:
         if not self._ready:
             await self.init()
-        db = await self._acquire()
-        try:
-            yield db
-        finally:
-            await self._release(db)
+        # 2026-11-27：池子原来是「无限开、只裁剪空闲」，并发一高就退化成 N 条连接。
+        # 用信号量把同时借出的数量真正卡在 POOL_SIZE。
+        sem = self.__dict__.get("_pool_sem")
+        if sem is None:
+            sem = asyncio.Semaphore(self.POOL_SIZE)
+            self.__dict__["_pool_sem"] = sem
+        async with sem:
+            db = await self._acquire()
+            try:
+                yield db
+            finally:
+                await self._release(db)
 
     async def list_subs(self, user_id: int, with_nodes: bool = True) -> list[dict[str, Any]]:
         """List subscriptions.
@@ -990,23 +1013,43 @@ class Store:
                 # 已领过的人可重复查看内容，但不扣减份数
                 return True, "已再次查看", share
 
-            if share["claimed_count"] >= share["max_views"]:
-                return False, "⚠️ 份数已领完！", share
-
-            # 记录领取
-            await db.execute(
-                "INSERT INTO share_claims(share_code, user_id, claimed_at) VALUES(?, ?, ?)",
-                (code, user_id, now),
-            )
-            await db.execute(
-                "UPDATE shares SET claimed_count = claimed_count + 1 WHERE code=?", (code,)
-            )
-            await db.commit()
+            # 2026-11-27：原来的「先查份数、再 INSERT、再 +1」不是原子的 ——
+            # 连点两下能领两份，UNIQUE(share_code,user_id) 冲突还会把
+            # IntegrityError 冒到全局 handler（用户看到「操作失败」）。
+            # 改成条件 UPDATE 抢占名额，抢占成功才插 claim。
+            await db.execute("BEGIN IMMEDIATE")
+            try:
+                cur = await db.execute(
+                    "UPDATE shares SET claimed_count = claimed_count + 1 "
+                    "WHERE code=? AND claimed_count < max_views",
+                    (code,),
+                )
+                if cur.rowcount != 1:
+                    await db.rollback()
+                    cur = await db.execute("SELECT * FROM shares WHERE code=?", (code,))
+                    row2 = await cur.fetchone()
+                    return False, "⚠️ 份数已领完！", dict(row2) if row2 else share
+                try:
+                    await db.execute(
+                        "INSERT INTO share_claims(share_code, user_id, claimed_at) VALUES(?, ?, ?)",
+                        (code, user_id, now),
+                    )
+                except sqlite3.IntegrityError:
+                    # 并发下已被同一个用户抢先领过：回滚名额，按「再次查看」处理
+                    await db.rollback()
+                    cur = await db.execute("SELECT * FROM shares WHERE code=?", (code,))
+                    row2 = await cur.fetchone()
+                    return True, "已再次查看", dict(row2) if row2 else share
+                await db.commit()
+            except Exception:  # noqa: BLE001
+                with suppress(Exception):
+                    await db.rollback()
+                raise
 
             # 重新拉取最新数据
             cur = await db.execute("SELECT * FROM shares WHERE code=?", (code,))
-            share = dict(await cur.fetchone())
-            return True, "领取成功", share
+            row2 = await cur.fetchone()
+            return True, "领取成功", dict(row2) if row2 else share
 
 
 def nodes_of(sub: dict[str, Any]) -> list[dict[str, Any]]:

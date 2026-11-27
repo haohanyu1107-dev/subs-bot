@@ -15,6 +15,11 @@ from telegram.ext import ContextTypes
 
 import guard_ext as guardx
 
+# bot 顶层依赖（启动自检用）。
+REQUIRES_BOT = (
+    "store",
+)
+
 _DEPS: dict = {}
 
 
@@ -24,7 +29,8 @@ def set_deps(**kw: Any) -> None:
 
 def _store():
     if "store" not in _DEPS:
-        import bot as _b
+        import _botmod
+        _b = _botmod.bot_module()
         _DEPS["store"] = _b.store
     return _DEPS["store"]
 

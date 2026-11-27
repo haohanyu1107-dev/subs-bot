@@ -6,8 +6,8 @@
   - _short_pick_html：浏览器打开短链时看到的网页选择页（270 行 HTML）
 
 依赖很窄：subs_format（格式化纯函数层）+ config.PUBLIC_BASE_URL +
-telegram 三个类型 + 标准库 html/quote。切出后 bot.py 用 star-import
-保持所有调用点不变。
+telegram 三个类型 + 标准库 html/quote。bot.py 用显式 import 引入这些符号
+（2026-11-27 起不再用 star-import），漏搬符号由 tests/test_static_names.py 拦下。
 
 注意：_short_pick_html 曾经因为「选中格式」被 `_known_format_key` 归一化，
 机器人内部一律用 format_key 而不是用户输入的原始格式名——改这里别改坏。

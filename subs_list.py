@@ -4,7 +4,8 @@
 
 符号解析规则（按顺序）：
   1. 本模块顶层定义（下面的 def）
-  2. 从本模块全局 dict 取（FORMAT_LABELS / _SIZE_UNITS 已在本地注入副本）
+  2. 本模块全局字典（若有）→ 否则借 bot 顶层的那一份（FORMAT_LABELS / _SIZE_UNITS
+     只在 bot 里存在一份，这里绝不复制，避免两份字典各自漂移）
   3. 都不在 → 惰性回 bot 模块顶层取（error_evidence_line 等，仅首次）
 
 注意：不要用模块级 `__getattr__` —— 测试用 spec_from_file_location 造 bot 模块时
@@ -16,7 +17,6 @@ from __future__ import annotations
 import datetime
 import html
 import re
-from datetime import datetime as _dt
 from typing import Any
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
@@ -33,25 +33,31 @@ from subs_format import (
 )
 from convert import format_expire, is_unlimited_total, remain_text
 
+# bot 顶层依赖（启动自检用）。这些字典/函数只在 bot 里有一份，本模块只借用。
+REQUIRES_BOT = (
+    "FORMAT_LABELS",
+    "_SIZE_UNITS",
+    "nodes_of",
+    "error_evidence_line",
+)
+
 _MISSING = object()
 
 def _parent(name: str):
     v = globals().get(name, _MISSING)
     if v is not _MISSING:
         return v
-    import bot as _b
+    import _botmod
+    _b = _botmod.bot_module()
     v = getattr(_b, name, _MISSING)
     if v is _MISSING:
         raise NameError(f"name '{name}' is not defined")
     return v
 
-FORMAT_LABELS: dict[str, str] = {}
-_SIZE_UNITS: dict[str, float] = {}
 
 def L(name: str):
-    """字面量表惰性访问：本地副本 → bot 顶层。"""
-    import bot as _b
-    return getattr(_b, name)
+    """字面量表惰性访问：本地副本 → bot 顶层（缺失时报 NameError，与 _parent 同语义）。"""
+    return _parent(name)
 
 def format_label(kind: str) -> str:
     key = format_key(kind)
@@ -252,10 +258,15 @@ def parse_expire_input(text: str) -> int | None:
     if re.fullmatch(r"(不限时间|不限|长期|长期有效|永久|永不过期|∞|unlimited)", raw, re.I):
         return -1
     m = re.fullmatch(r"([0-9]+)\s*(?:天|d|day|days)?", raw, re.I)
-    if m and len(m.group(1)) <= 4:
-        days = int(m.group(1))
-        if 0 < days <= 36500:
-            return int(time.time()) + days * 86400
+    if m:
+        digits = m.group(1)
+        value = int(digits)
+        # 2026-11-27：`2027` 曾被当成「2027 天后」= 2032 年到期。
+        # 4 位且落在年份区间 → 按该年 12-31 结束；≤3 位才是天数。
+        if len(digits) == 4 and 1990 <= value <= 2100:
+            return int(datetime(value, 12, 31, 23, 59, 59).timestamp())
+        if len(digits) <= 3 and 0 < value <= 36500:
+            return int(time.time()) + value * 86400
     for fmt in ("%Y-%m-%d", "%Y/%m/%d", "%Y.%m.%d", "%Y年%m月%d日"):
         try:
             # 按本地时区解释（naive datetime 的 timestamp() 即为本地口径）
@@ -322,7 +333,6 @@ def _manual_flow_desc(sub: dict[str, Any]) -> str:
     return "无（源站未提供）"
 
 def list_button_label(idx: int, sub: dict[str, Any]) -> str:
-    total = eff_total(sub)
     remain = remain_traffic_gb(sub)
     badge = manual_badge(sub)
     if eff_unlimited(sub):
@@ -397,7 +407,9 @@ def sub_summary_line(idx: int, sub: dict[str, Any]) -> str:
             f"#{idx} <b>{html.escape(sub['name'])}</b>\n"
             f"流量：{html.escape(hint)}{html.escape(exp_txt)}<i>（取自订阅正文）</i>"
         )
-    expire = remain_text(sub.get("expire_at"))
+    # 与详情页同口径：手动设定的到期日优先（eff_expire）
+    _exp_ts = eff_expire(sub)
+    expire = remain_text(_exp_ts) if _exp_ts else "不限时间"
     return (
         f"#{idx} <b>{html.escape(sub['name'])}</b>\n"
         f"剩余流量 {html.escape(remain_s)} · {html.escape(expire)}"
@@ -453,7 +465,9 @@ def detail_text(
     else:
         lines.append(html.escape(expire_line(sub)))
         if eff_expire(sub):
-            lines.append(f"剩余 {html.escape(_expire_display(sub))}")
+            _disp = _expire_display(sub)
+            # 「已过期」再加「剩余」前缀读起来自相矛盾
+            lines.append(_disp if _disp == "已过期" else f"剩余 {html.escape(_disp)}")
     lines.extend(["", f"📡 <b>节点 · {len(nodes)} 个</b>",
                   f"<blockquote expandable>{node_preview}</blockquote>"])
     notes = []

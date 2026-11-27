@@ -12,13 +12,10 @@ import sys as _sys
 from typing import Any
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
-from telegram.constants import ChatAction
 from telegram.ext import (
     ApplicationHandlerStop,
     CallbackQueryHandler,
     CommandHandler,
-    MessageHandler,
-    filters,
 )
 
 # P2 修复：bot.py 以 `python bot.py` 运行时本模块名是 `__main__`，普通
@@ -159,9 +156,13 @@ async def cmd_sort(update: Update, context) -> None:
 
 async def cb_sort(update: Update, context) -> None:
     q = update.callback_query
+    # group=-1 的 handler 先于 bot.py 的 deny 执行，这里必须自己拦一次。
+    if await B.deny(update):
+        return
     await q.answer()
     mode = q.data.split(":", 1)[1]
-    context._user_id = update.effective_chat.id
+    # 2026-11-27：原来用 effective_chat.id，群里点按钮会把排序写进群主配置。
+    context._user_id = update.effective_user.id
     await _set_sort_mode(context, mode)
     await q.edit_message_text(f"✅ 排序已切换为：{mode}")
     user_id = update.effective_user.id
@@ -203,6 +204,8 @@ async def cmd_share(update: Update, context) -> None:
 
 async def cb_share(update: Update, context) -> None:
     q = update.callback_query
+    if await B.deny(update):
+        return
     await q.answer()
     _, kind, sub_id = q.data.split(":", 2)
     user_id = update.effective_user.id
@@ -323,6 +326,8 @@ async def cmd_del(update: Update, context) -> None:
 
 async def cb_del(update: Update, context) -> None:
     q = update.callback_query
+    if await B.deny(update):
+        return
     await q.answer()
     _, act, sub_id = q.data.split(":", 2)
     if act == "no":

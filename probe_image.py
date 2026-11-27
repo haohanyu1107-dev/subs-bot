@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import html
+import os
 import json
 import re
 import subprocess
@@ -20,6 +21,9 @@ from probe_ext import _calc_stat, asn_short, clean_name, region_zh, verdict_plai
 
 TABLE_PY = "/opt/subs-bot/table_image.py"
 IMG_DIR = "/opt/subs-bot/data/probe-img"
+# 2026-11-27：探测图只发给用户一次，留 7 天回看即可；再按数量封顶防刷盘。
+IMG_TTL_DAYS = int(os.getenv("PROBE_IMG_TTL_DAYS", "7"))
+IMG_KEEP_MAX = int(os.getenv("PROBE_IMG_KEEP_MAX", "200"))
 IMG_ROWS = 12
 IMG_MAX_PAGES = 5
 IMG_WIDTHS = [164, 140, 120, 160, 162, 96]
@@ -110,6 +114,31 @@ def probe_image_payload(
     }
 
 
+def _prune_img_dir(d: Path) -> None:
+    """删除过期与超量的探测图。任何异常都不影响出图。"""
+    try:
+        files = [p for p in d.glob("probe-*.png") if p.is_file()]
+    except Exception:  # noqa: BLE001
+        return
+    cutoff = time.time() - IMG_TTL_DAYS * 86400
+    keep = []
+    for p in files:
+        try:
+            if p.stat().st_mtime < cutoff:
+                p.unlink(missing_ok=True)
+            else:
+                keep.append(p)
+        except Exception:  # noqa: BLE001
+            continue
+    if len(keep) > IMG_KEEP_MAX:
+        keep.sort(key=lambda p: p.stat().st_mtime)
+        for p in keep[: len(keep) - IMG_KEEP_MAX]:
+            try:
+                p.unlink(missing_ok=True)
+            except Exception:  # noqa: BLE001
+                continue
+
+
 def render_probe_images(sub_name: str, data: dict[str, Any],
                         cached_at: float | None = None) -> tuple[list[str], list[str]]:
     """渲染 1..N 张 PNG。返回 (文件列表, 头部文案行)。失败返回 ([], [])。"""
@@ -123,6 +152,7 @@ def render_probe_images(sub_name: str, data: dict[str, Any],
     d = Path(IMG_DIR)
     try:
         d.mkdir(parents=True, exist_ok=True)
+        _prune_img_dir(d)
     except Exception:
         return [], []
     files: list[str] = []

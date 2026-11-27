@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import sys
 import time
 from typing import Any
 
@@ -28,10 +29,12 @@ def _key(chat_id: int, sub_id: int) -> str:
     return f"{PROBE_PREFIX}{chat_id}:{sub_id}"
 
 
-async def _sh(cmd: str, timeout: float = 20.0) -> tuple[bool, str]:
+async def _exec(argv: list[str], timeout: float = 20.0) -> tuple[bool, str]:
+    """2026-11-27：原来用 create_subprocess_shell 拼字符串，job_id 来自队列
+    输出（外部数据），被拼进 shell 就是命令注入。改成 argv 直接执行。"""
     try:
-        proc = await asyncio.create_subprocess_shell(
-            cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        proc = await asyncio.create_subprocess_exec(
+            *argv, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
         out, err = await asyncio.wait_for(proc.communicate(), timeout)
         if proc.returncode == 0:
             return True, out.decode(errors="replace")
@@ -76,7 +79,7 @@ async def enqueue(chat_id: int, sub_id: int, title: str, proxies: list[str]) -> 
             json.dump(job, fh, ensure_ascii=False)
     except OSError as exc:
         return {"ok": False, "why": f"写任务文件失败: {exc}"}
-    ok, out = await _sh(f"python3 {CN_CTL} enqueue --job-file {f}")
+    ok, out = await _exec([sys.executable or "python3", CN_CTL, "enqueue", "--job-file", str(f)])
     # 队列已经把内容读走，立刻删掉，否则用户每点一次就在 /tmp 留一个文件。
     try:
         os.remove(f)
@@ -95,7 +98,7 @@ async def enqueue(chat_id: int, sub_id: int, title: str, proxies: list[str]) -> 
 
 async def result_of(job_id: str) -> dict[str, Any] | None:
     """读结果：None=未完成；dict=结果（可能 ok=False）。"""
-    ok, out = await _sh(f"python3 {CN_CTL} result --id {job_id}")
+    ok, out = await _exec([sys.executable or "python3", CN_CTL, "result", "--id", str(job_id)])
     out = out.strip()
     if not out or out == "NORESULT":
         return None

@@ -123,7 +123,6 @@ def build_probe_page(sub_name: str, data: dict[str, Any],
     for r in rows:
         nm = str((r.get("node") or {}).get("name") or r.get("name") or "")
         cc_e = str(((r.get("eGeo") or {}).get("countryCode") or "")).upper()
-        cc_x = str(((r.get("xGeo") or {}).get("countryCode") or r.get("xCC") or "")).upper()
         pref = "! " if r.get("mismatch") else ""
         name_cell = _cell("n", pref + _flag(cc_e) + " " + clean_name(nm))
         entry_rows.append(

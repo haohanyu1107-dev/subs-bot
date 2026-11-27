@@ -360,7 +360,6 @@ def render(payload, out_path):
             d.text((margin, y), sec["label"], font=f_label, fill=INK)
             y += label_h
 
-        table_top = y
         # 表头：不加底色，只在下方画一条稍粗的线
         x = margin
         for i, htxt in enumerate(sec["headers"]):

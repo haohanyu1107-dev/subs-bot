@@ -90,5 +90,53 @@ if Path(PI.TABLE_PY).exists():
     for f in files:
         Path(f).unlink(missing_ok=True)
 
+print("\n[5] 探测图滚动清理（TTL + 数量封顶）")
+import os as _os
+import tempfile as _tf
+import time as _t
+
+with _tf.TemporaryDirectory() as _td:
+    _d = Path(_td)
+    _old = []
+    for _i in range(2):
+        _p = _d / f"probe-old-{_i}.png"
+        _p.write_bytes(b"x")
+        _os.utime(_p, (_t.time() - 8 * 86400, _t.time() - 8 * 86400))
+        _old.append(_p)
+    _fresh = []
+    for _i in range(3):
+        _p = _d / f"probe-new-{_i}.png"
+        _p.write_bytes(b"x")
+        _os.utime(_p, (_t.time() - _i * 60, _t.time() - _i * 60))
+        _fresh.append(_p)
+    _other = _d / "keep-me.txt"
+    _other.write_bytes(b"x")
+    _max = PI.IMG_KEEP_MAX
+    PI.IMG_KEEP_MAX = 200
+    PI._prune_img_dir(_d)
+    ck(not any(p.exists() for p in _old), "超过 TTL 的探测图被删")
+    ck(all(p.exists() for p in _fresh), "未过期探测图保留")
+    ck(_other.exists(), "非 probe-*.png 的文件不被动")
+
+    for _p in list(_d.glob("probe-*.png")):   # 先清场，避免 mtime 相同导致顺序不定
+        _p.unlink(missing_ok=True)
+    for _i in range(4):
+        _p = _d / f"probe-cap-{_i}.png"
+        _p.write_bytes(b"x")
+        _os.utime(_p, (_t.time() - (_i + 1) * 100, _t.time() - (_i + 1) * 100))
+    PI.IMG_KEEP_MAX = 2
+    PI._prune_img_dir(_d)
+    _left = sorted(p.name for p in _d.glob("probe-*.png"))
+    ck(len(_left) == 2, f"数量封顶后只剩 2 张（实际 {len(_left)}: {_left}）")
+    ck("probe-cap-0.png" in _left and "probe-cap-1.png" in _left,
+       "封顶时保留最新两张", str(_left))
+    PI.IMG_KEEP_MAX = _max
+
+    try:
+        PI._prune_img_dir(_d / "not-exist")
+        ck(True, "目录不存在时静默返回")
+    except Exception as _exc:  # noqa: BLE001
+        ck(False, "目录不存在时静默返回", repr(_exc))
+
 print(f"\n=== probe_image: {PASS} passed, {FAIL} failed ===")
 sys.exit(1 if FAIL else 0)
