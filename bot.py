@@ -84,6 +84,12 @@ from convert import (
     to_singbox,
     to_surge,
 )
+
+# ── 2026-11-27 模块化：格式化/用量纯函数层切到 subs_format.py ──
+# 这些函数原本就在本文件，切出后行为零改动；这里 star-import 保持所有
+# 旧调用点（render_nodes / *_short_* / detail_text / http_* 等）一行都不用改。
+from subs_format import *  # noqa: F401,F403
+from subs_format import __all_check__ as _fmt_all_check  # noqa: F401
 from db import Store, nodes_of
 import adblock_ext as AB
 import routing_ext as RT
@@ -355,53 +361,6 @@ def collect_smart_url(token: str) -> str:
 # 客户端格式别名：按钮、URL 和用户输入可能写 ClashMeta、sing-box、
 # Quantumult X 等。后端渲染只认一组稳定的 kind；不归一化就会落进
 # Clash 兜底，客户端导入后出现 0 节点或格式错误。
-FORMAT_ALIASES: dict[str, str] = {
-    "clash": "clash",
-    "clashmeta": "clash",
-    "clash-meta": "clash",
-    "meta": "clash",
-    "mihomo": "clash",
-    "stash": "clash",
-    "singbox": "singbox",
-    "sing-box": "singbox",
-    "sbox": "singbox",
-    "base64": "base64",
-    "v2ray": "base64",
-    "v2rayng": "base64",
-    "v2rayn": "base64",
-    "nekobox": "base64",
-    "shadowrocket": "shadowrocket",
-    "sr": "shadowrocket",
-    "rocket": "shadowrocket",
-    "surge": "surge",
-    "surgemac": "surge",
-    "surge-mac": "surge",
-    "surfboard": "surfboard",
-    "loon": "loon",
-    "qx": "qx",
-    "quantumult": "qx",
-    "quantumultx": "qx",
-    "quantumult-x": "qx",
-    "egern": "egern",
-    "hiddify": "singbox",
-    "karing": "clash",
-    "cmfa": "clash",
-    "flclash": "clash",
-    "bettbox": "clash",
-    "clashverge": "clash",
-    "mihomoparty": "clash",
-    "flclashpc": "clash",
-    "uri": "uri",
-    "anywhere": "singbox",
-    "json": "singbox",
-}
-def normalize_format(kind: str | None, default: str = "clash") -> str:
-    """把格式名归一化为 render_nodes / http_* 能稳定处理的 kind。"""
-    key = re.sub(r"[\s_]+", "-", (kind or "").strip().lower()).strip("-")
-    return FORMAT_ALIASES.get(key, FORMAT_ALIASES.get(key.replace("-", ""), default))
-def format_key(kind: str | None) -> str:
-    """规范化客户端 key，但保留 CMFA / Hiddify / v2rayNG 等客户端身份。"""
-    return re.sub(r"[\s_]+", "-", (kind or "").strip().lower()).strip("-")
 FORMAT_LABELS: dict[str, str] = {
     "smart": "智能适配",
     "clash": "Clash Meta",
@@ -425,42 +384,6 @@ def format_label(kind: str) -> str:
             if format_key(item_key) == key:
                 return label
     return FORMAT_LABELS.get(normalize_format(key), kind)
-def format_deeplink(kind: str, url: str, name: str = "订阅") -> str:
-    """生成客户端一键导入深链；没有对应 scheme 时返回空串。"""
-    key = format_key(kind)
-    if key == "smart":
-        return ""
-    if key == "base64":
-        return ""
-    direct = AB.client_deeplink(key, url, name)
-    if direct:
-        return direct
-    normalized = normalize_format(key)
-    if normalized == "base64":
-        return ""
-    return AB.client_deeplink(normalized, url, name)
-# 短链访问者识别：浏览器 → 网页选择页；订阅客户端 → 直接跳转订阅内容。
-# 判据保守：只有明确浏览器特征（Mozilla 系）且非客户端特征时才给网页；
-# 未知 UA 一律跳转，保证不带特征 UA 的新客户端也能直接订阅。
-_BROWSER_UA_TOKENS = (
-    "mozilla", "applewebkit", "chrome/", "safari/", "firefox/",
-    "gecko/", "edg/", "opr/", "opera/", "vivaldi", "micromessenger",
-)
-_SUB_CLIENT_UA_TOKENS = (
-    "clash", "mihomo", "flclash", "stash", "bettbox", "karing",
-    "sing-box", "singbox", "sfa/", "sfi/", "sfm/", "hiddify",
-    "shadowrocket", "surge", "loon", "quantumult", "surfboard",
-    "egern", "nekobox", "v2rayng", "v2rayn", "v2ray",
-    "sub-store", "substore", "sublink",
-)
-def wants_html_picker(user_agent: str) -> bool:
-    """短链访问者是否应看到网页选择页（而不是直接跳转订阅内容）。"""
-    ua = (user_agent or "").lower()
-    if not ua:
-        return False
-    if any(token in ua for token in _SUB_CLIENT_UA_TOKENS):
-        return False
-    return any(token in ua for token in _BROWSER_UA_TOKENS)
 def short_result_markup(
     *,
     short: str,
@@ -618,25 +541,6 @@ def progress_bar(used: float | None, total: float | None) -> str:
     pct = max(0, min(100, int(used * 100 / total)))
     filled = pct // 10
     return f"[{'█' * filled}{'░' * (10 - filled)}] {pct}%"
-def remain_traffic_gb(sub: dict[str, Any]) -> float | None:
-    """剩余流量（GB）。
-    手动设定过总量、但没报已用量时按「已用 0」计，剩余即全额。
-    用户手动设总量本来就是告诉 bot 自己套餐额度；若此时还要求再补一条
-    「已用 0GB」才能显示，列表会一直停留在「? GB」。
-    只在没有手动总量时才沿用源站的 traffic_used——源站订阅拿不到已用量
-    就代表信息不全，不能凭空当成 0，否则会显示虚假的满额剩余。
-    """
-    used = eff_used(sub)
-    total = eff_total(sub)
-    if manual_total_of(sub) is not None and not manual_is_unlimited(sub):
-        if used is None:
-            used = 0.0
-    if used is None or total is None:
-        return None
-    # 「不限量」哨兵值（如 9999999999 GB）不能拿来做减法，否则剩下多少全失真
-    if is_unlimited_total(total):
-        return None
-    return max(float(total) - float(used), 0.0)
 def sort_key_remain(sub: dict[str, Any]) -> float:
     """列表按「剩余流量」排序的键。
     不限量的订阅排最前（返回正无穷），而不是被 9999999999 这种哨兵值顶到榜首
@@ -646,72 +550,6 @@ def sort_key_remain(sub: dict[str, Any]) -> float:
         return float("inf")
     remain = remain_traffic_gb(sub)
     return remain if remain is not None else -1.0
-# ── 手动覆盖（源站不给流量/到期时的兜底）────────────────────────
-# 很多自建/分享类订阅根本没有 subscription-userinfo 头，也没有正文线索，
-# 列表里只能显示「源站未提供流量与到期」。用户自己知道套餐额度，
-# 允许手动设定总量/到期，并可用「不限量 / 不限时间」表示无限制。
-MANUAL_UNLIMITED = -1.0  # manual_total 的哨兵：不限量
-def manual_total_of(sub: dict[str, Any]) -> float | None:
-    """用户手动设定的总量（GB）。返回 MANUAL_UNLIMITED 表示不限量。"""
-    v = sub.get("manual_total")
-    if v is None:
-        return None
-    try:
-        return float(v)
-    except (TypeError, ValueError):
-        return None
-def manual_is_unlimited(sub: dict[str, Any]) -> bool:
-    return manual_total_of(sub) == MANUAL_UNLIMITED
-def manual_expire_of(sub: dict[str, Any]) -> int | None:
-    """用户手动设定的到期时间戳。返回 -1 表示「不限时间」。"""
-    v = sub.get("manual_expire")
-    if v is None:
-        return None
-    try:
-        return int(v)
-    except (TypeError, ValueError):
-        return None
-def manual_expire_unlimited(sub: dict[str, Any]) -> bool:
-    return manual_expire_of(sub) == -1
-def eff_total(sub: dict[str, Any]) -> float | None:
-    """生效的总量：手动值优先于源站值。不限量时返回 None（由 *is_unlimited 判断）。"""
-    m = manual_total_of(sub)
-    if m == MANUAL_UNLIMITED:
-        return None
-    if m is not None:
-        return m
-    t = sub.get("traffic_total")
-    return float(t) if t else None
-def eff_unlimited(sub: dict[str, Any]) -> bool:
-    """是否「不限量」：用户手动设的优先，其次是源站哨兵值。"""
-    manual_total = manual_total_of(sub)
-    if manual_total is not None:
-        return manual_total == MANUAL_UNLIMITED
-    return is_unlimited_total(sub.get("traffic_total"))
-def eff_used(sub: dict[str, Any]) -> float | None:
-    """生效的已用量：手动值优先。"""
-    m = sub.get("manual_used")
-    if m is not None:
-        try:
-            return float(m)
-        except (TypeError, ValueError):
-            pass
-    u = sub.get("traffic_used")
-    return float(u) if u is not None else None
-def eff_expire(sub: dict[str, Any]) -> int | None:
-    """生效的到期时间戳：手动值优先。不限时间返回 None。"""
-    m = manual_expire_of(sub)
-    if m == -1:
-        return None
-    if m is not None and m > 0:
-        return m
-    e = sub.get("expire_at")
-    return int(e) if e else None
-def eff_expire_unlimited(sub: dict[str, Any]) -> bool:
-    """是否「不限时间」：用户手动设的优先。"""
-    if manual_expire_unlimited(sub):
-        return True
-    return False
 def manual_badge(sub: dict[str, Any]) -> str:
     """手动设定项的提示标记，避免用户误以为是源站数据。"""
     if sub.get("manual_total") is not None or sub.get("manual_expire") is not None:
@@ -841,54 +679,6 @@ def _manual_flow_desc(sub: dict[str, Any]) -> str:
     if hint:
         return f"{hint}（取自订阅正文）"
     return "无（源站未提供）"
-def hum_gb(val: float | None, compact: bool = False) -> str:
-    """把 GB 数值按量级转成好读的单位（GB / TB / PB）。
-    ``compact=True`` 去掉数字与单位间的空格，供内联搜索结果这类窄标题使用。
-    """
-    if val is None:
-        return "?"
-    v = float(val)
-    if v >= 1024 * 1024:
-        out = f"{v / 1024 / 1024:.2f} PB"
-    elif v >= 1024:
-        out = f"{v / 1024:.2f} TB"
-    else:
-        out = f"{v:.2f} GB"
-    return out.replace(" ", "") if compact else out
-def _hints_map(sub: dict[str, Any]) -> dict[str, Any]:
-    raw = sub.get("hints_json")
-    if not raw:
-        return {}
-    try:
-        data = json.loads(raw) if isinstance(raw, str) else dict(raw)
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
-def _expire_hint_of(sub: dict[str, Any]) -> str:
-    """正文里提到的到期说法（「长期有效」等），标准头缺失时用。"""
-    h = _hints_map(sub).get("expire_hint")
-    return str(h).strip() if h else ""
-def flow_hint_text(sub: dict[str, Any], brief: bool = False) -> str:
-    """正文线索的简短描述：标准头缺失时用来替代「? GB」。
-    ``brief=True`` 只给流量部分（按钮标题用，避免和第二段的到期信息重复）。
-    """
-    hints = _hints_map(sub)
-    if not hints:
-        return ""
-    bits = []
-    if hints.get("remain_hint"):
-        bits.append(f"剩{hints['remain_hint']}")
-    elif hints.get("total_hint"):
-        bits.append(f"共{hints['total_hint']}")
-    elif hints.get("used_hint"):
-        bits.append(f"已用{hints['used_hint']}")
-    if brief:
-        return " · ".join(bits)
-    if hints.get("expire_hint"):
-        bits.append(f"至{hints['expire_hint']}")
-    if hints.get("reset_days") is not None:
-        bits.append(f"{hints['reset_days']}天后重置")
-    return " · ".join(bits)
 def list_button_label(idx: int, sub: dict[str, Any]) -> str:
     total = eff_total(sub)
     remain = remain_traffic_gb(sub)
