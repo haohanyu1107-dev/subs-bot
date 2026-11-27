@@ -94,6 +94,8 @@ from subs_short import *  # noqa: F401,F403
 from subs_short import __all_check__ as _short_all_check  # noqa: F401
 import subs_auto as SA  # 自动刷新组（2026-11-27 切出）
 from subs_auto import auto_panel_view, cmd_auto_from_callback  # noqa: F401
+import subs_share as SS  # 分享组（2026-11-27 切出）
+from subs_share import format_split_share_content  # noqa: F401
 from db import Store, nodes_of
 import adblock_ext as AB
 import routing_ext as RT
@@ -4079,91 +4081,10 @@ async def _on_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         await handle_auth_callback(q, context, data, user_id)
         return
     # ── 公开私密分享领取：任何人均可参与，不受管理员白名单拦截 ─────────────────────
-    if data.startswith("share:c:"):
-        code = data.split(":")[-1]
-        ok, msg, share = await store.claim_share(code, user_id)
-        if not ok:
-            await q.answer(msg, show_alert=True)
-            if share and (share["claimed_count"] >= share["max_views"] or share["expire_at"] < int(time.time())):
-                with suppress(Exception):
-                    await q.edit_message_text(
-                        f"🔒 <b>私密分享已失效</b>\n\n原因: {msg}\n来自: {html.escape(share.get('sender_name') or '用户')}",
-                        parse_mode=ParseMode.HTML,
-                    )
+    # 2026-11-27 模块化：share:* 回调搬到 subs_share.handle()
+    if data.startswith("share:"):
+        if await SS.handle(data, q, context, user_id, allowed):
             return
-        # 成功：尝试通过私聊把内容发给他 (各字段独立隔离灰框，轻触即可单独复制)
-        sent_pm = False
-        pm_err = ""
-        split_body = format_split_share_content(share["content"])
-        pm_text = (
-            "🎁 <b>您领取的私密分享内容如下：</b>\n"
-            f"👤 来自: {html.escape(share.get('sender_name') or '用户')}\n\n"
-            f"{split_body}\n\n"
-            "<i>💡 轻触上方灰底内容即可直接复制。</i>"
-        )
-        try:
-            await context.bot.send_message(
-                chat_id=user_id,
-                text=pm_text,
-                parse_mode=ParseMode.HTML,
-                disable_web_page_preview=True,
-            )
-            sent_pm = True
-        except Exception as e:
-            pm_err = str(e)
-        bot_user = get_bot_username(context.bot)
-        if sent_pm:
-            alert_msg = (
-                "🎁 领取成功！\n\n"
-                f"内容已私信送达 @{bot_user}，轻触私信灰底框即可一键复制！\n\n"
-                f"预览：\n{share['content']}"
-            )
-        else:
-            alert_msg = (
-                "🎁 领取成功！\n\n"
-                f"{share['content']}\n\n"
-                f"💡 建议先去 @{bot_user} 发送 /start 启用私聊，以后领取自动送达私聊可直接复制！"
-            )
-        # 截断防超过 Telegram 弹窗字数限制
-        await q.answer(alert_msg[:190], show_alert=True)
-        # 原地更新卡片进度
-        claimed = share["claimed_count"]
-        max_v = share["max_views"]
-        sender = share.get("sender_name") or "用户"
-        target_uid = share.get("target_user_id")
-        if claimed >= max_v:
-            new_text = (
-                "🔒 <b>私密分享 (已领完)</b>\n\n"
-                f"👤 来自: {html.escape(sender)}\n"
-                f"📦 份数: <code>{claimed}/{max_v}</code> (已满)\n"
-                "<i>此分享已全部被领取。</i>"
-            )
-            with suppress(Exception):
-                await q.edit_message_text(
-                    new_text,
-                    parse_mode=ParseMode.HTML,
-                    reply_markup=InlineKeyboardMarkup([
-                        [InlineKeyboardButton("🔒 已领完", callback_data="noop")]
-                    ]),
-                )
-        else:
-            new_text = (
-                "🔒 <b>私密分享</b>\n\n"
-                f"👤 来自: {html.escape(sender)}\n"
-                f"📦 份数: <code>{claimed}/{max_v}</code>\n"
-            )
-            if target_uid:
-                new_text += f"🎯 指定接收人: <code>{target_uid}</code>\n"
-            new_text += "\n<i>点击下方按钮即可进入 Bot 领取。</i>"
-            with suppress(Exception):
-                await q.edit_message_text(
-                    new_text,
-                    parse_mode=ParseMode.HTML,
-                    reply_markup=InlineKeyboardMarkup([
-                        [InlineKeyboardButton(f"🎁 领取 ({claimed}/{max_v})", callback_data=f"share:c:{code}")]
-                    ]),
-                )
-        return
     # 管理员白名单拦截（其余管理指令如删除、刷新、导出必须经过授权）
     if await deny(update):
         return
@@ -6156,35 +6077,6 @@ async def start_http(app: Application) -> web.AppRunner:
     await site.start()
     log.info("HTTP on %s:%s", HTTP_HOST, HTTP_PORT)
     return runner
-def format_split_share_content(raw_content: str) -> str:
-    """把私密分享内容格式化为彼此隔离的独立代码框，轻触即可单独复制，防止连带全选。"""
-    lines = [line.strip() for line in raw_content.splitlines() if line.strip()]
-    body_parts: list[str] = []
-    # 1. 检测是否为格式化的订阅包（含名称、原链、Clash配置等）
-    is_sub_pack = any("原始链接" in l or "Clash 配置" in l for l in lines)
-    if is_sub_pack:
-        for l in lines:
-            if "：" in l:
-                label, _, val = l.partition("：")
-            elif ":" in l:
-                label, _, val = l.partition(":")
-            else:
-                label, val = "内容", l
-            label = label.strip()
-            val = val.strip()
-            if not val:
-                continue
-            # 每一项单独使用代码框包裹，并且中间空一行做物理隔离
-            body_parts.append(f"<b>{html.escape(label)}：</b>\n<code>{html.escape(val)}</code>")
-        return "\n\n".join(body_parts)
-    # 2. 检测是否为多行节点或多条链接
-    if len(lines) > 1:
-        for i, l in enumerate(lines, 1):
-            body_parts.append(f"<b>片段 #{i}：</b>\n<code>{html.escape(l)}</code>")
-        return "\n\n".join(body_parts)
-    # 3. 单条内容：单一隔离框
-    single_val = raw_content.strip()
-    return f"<b>内容如下：</b>\n<code>{html.escape(single_val)}</code>"
 def parse_share_query(raw: str) -> tuple[int, int | None, int, str] | None:
     """Parse ``Share [x份数] [id用户ID] [s分钟] 内容`` syntax."""
     s = raw.strip()
@@ -6640,6 +6532,7 @@ def build_app() -> Application:
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
     # Node 端独有功能补齐（/sort /share /refresh /rename /del /undo /menu /soon /speed /panel /merge）
     SA.set_deps(store=store, allowed=allowed)
+    SS.set_deps(store=store, get_bot_username=get_bot_username)
     import compat_ext as CE
     CE.attach(app)
     app.add_error_handler(on_error)
