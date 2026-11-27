@@ -179,9 +179,18 @@ async def main():
     src = open(getattr(bot, "__file__"), encoding="utf-8").read()
     ok("short_open_markup" not in src, "旧强制开网页函数已移除")
     ok("打开选择页" not in src, "无「打开选择页」残留文案")
-    ok(src.count("short_result_text(") >= 5, "四处取链入口均用 short_result_text",
-       src.count("short_result_text("))
-    ok("copy_text=CopyTextButton" in src, "复制按钮存在")
+    # 2026-11-27 模块化：short_result_text / short_result_markup 已切到
+    # subs_short.py，函数定义不再在 bot.py。断言改为「跨模块计数」：
+    # bot.py 的调用点 + 新模块里的定义都要算上，契约（四处入口都走这个函数）不变。
+    _here = os.path.dirname(os.path.abspath(__file__))
+    _sibs = ["subs_short.py", "subs_format.py"]
+    _all_src = src + "".join(
+        open(os.path.join(os.path.dirname(_here), f), encoding="utf-8").read()
+        for f in _sibs if os.path.exists(os.path.join(os.path.dirname(_here), f))
+    )
+    ok(_all_src.count("short_result_text(") >= 5, "四处取链入口均用 short_result_text",
+       _all_src.count("short_result_text("))
+    ok("copy_text=CopyTextButton" in _all_src, "复制按钮存在")
     ok("wants_html_picker" in src, "UA 感知函数存在")
 
     print(f"\n=== short direct: {PASS} passed, {FAIL} failed ===")
