@@ -5209,7 +5209,8 @@ def _aggregate_meta(subs: list[dict[str, Any]]) -> dict[str, Any]:
 async def http_probe_page(request: web.Request) -> web.Response:
     """可左右滑动的入口/出口表格页（结果由 bot 跑完探测后写入内存）。"""
     code = str(request.match_info.get("code") or "")
-    # code 形如 py{订阅id}，可被逐个枚举；按来源 IP 限速，扫描拿不到全量结果。
+    # 2026-11-27：code 已换成 "p" + token_urlsafe(9)（72bit 随机），不再可枚举；
+    # 限速保留，防止有人拿着自己的 code 反复抓页面。
     # 只有本机 nginx 转来的请求才采信头信息：优先 X-Real-IP（nginx 用 $remote_addr 覆盖，
     # 客户端伪造无效），没有时取 X-Forwarded-For 的最后一跳（$proxy_add_x_forwarded_for
     # 把真实来源追加在末尾），都不能用第一跳，否则随手写个头就能绕过限速。
@@ -6053,6 +6054,49 @@ def build_app() -> Application:
     CE.attach(app)
     app.add_error_handler(on_error)
     return app
+async def _startup_retry(step: str, factory, *, attempts: int = 5,
+                         base_delay: float = 2.0, _sleep=None):
+    """跑一个启动步骤，遇到「网络没通」退避重试。
+
+    判据是「这不是 Telegram 的 API 错误」而不是「这是某个网络异常类」：
+    实测不同 PTB 版本里 BadRequest / Conflict 的继承链会把 isinstance(NetworkError)
+    命中，按类名判会白等 30 秒才报一个本来立刻就该报的错（比如 409：另一个实例
+    正在 getUpdates）。API 错误一律立即抛出，让 journal 直接说真相。
+    """
+    from telegram.error import NetworkError
+
+    sleeper = _sleep or asyncio.sleep
+
+    # 实测这个 PTB 版本的继承链是反的：BadRequest < NetworkError < TelegramError，
+    # 于是 isinstance(exc, NetworkError) 对参数错也成立，按继承判必然误伤。
+    # 改成沿 MRO 比类名：API 错误（4xx/权限/冲突/限流）立即抛出，其余才算网络抖动。
+    API_ERRORS = frozenset({
+        "BadRequest", "Forbidden", "InvalidToken", "RetryAfter", "Conflict",
+        "ChatMigrated", "PassportDecryptionError", "EndPointNotFound",
+    })
+
+    def transient(exc: BaseException) -> bool:
+        if any(k.__name__ in API_ERRORS for k in type(exc).__mro__):
+            return False
+        return isinstance(exc, (NetworkError, asyncio.TimeoutError,
+                                ConnectionError, OSError))
+
+    for attempt in range(1, attempts + 1):
+        try:
+            return await factory()
+        except BaseException as exc:  # noqa: BLE001 —— 分类在 transient 里做
+            if isinstance(exc, asyncio.CancelledError) or not transient(exc):
+                raise
+            if attempt == attempts:
+                log.error("启动步骤「%s」重试 %d 次仍失败: %s", step, attempts, exc)
+                raise
+            delay = base_delay * (2 ** (attempt - 1))
+            log.warning("启动步骤「%s」第 %d/%d 次失败（%s: %s），%.0fs 后重试",
+                        step, attempt, attempts, type(exc).__name__, exc, delay)
+            await sleeper(delay)
+    return None  # pragma: no cover
+
+
 async def amain() -> None:
     app = build_app()
     runner = await start_http(app)
@@ -6060,9 +6104,9 @@ async def amain() -> None:
     warm_task: asyncio.Task[None] | None = None
     try:
         log.info("Bot starting...")
-        await app.initialize()
-        await app.start()
-        await register_commands(app)
+        await _startup_retry("initialize", app.initialize)
+        await _startup_retry("start", app.start)
+        await _startup_retry("register_commands", lambda: register_commands(app))
         check_command_table(app)
         # 加载授权名单（auth_users 表 → 内存镜像，供同步的 allowed() 使用）
         await reload_approved()
@@ -6085,7 +6129,13 @@ async def amain() -> None:
                 log.info("Bot username calibrated: @%s", CURRENT_BOT_USERNAME)
         except Exception as e:
             log.warning("Failed to calibrate bot username from API: %s", e)
-        await app.updater.start_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
+        # 2026-11-27：起动阶段最后一次外部调用，网络抖动同样重试；
+        # 409（另一个实例在 getUpdates）属于 API 错误，_startup_retry 会立刻抛。
+        await _startup_retry(
+            "start_polling",
+            lambda: app.updater.start_polling(drop_pending_updates=True,
+                                              allowed_updates=Update.ALL_TYPES),
+        )
         # 2026-11-27：systemd stop/restart 会发 SIGTERM，原来没有 handler，
         # asyncio.run 被直接打断，finally 里的 updater.stop / store.close 都不执行。
         stop_event = asyncio.Event()
