@@ -177,6 +177,28 @@ async def main() -> int:
     check("不再直接回静态说明", "AB.formats_text(), reply_markup=MAIN_KB" not in src)
     check("fmt: 分支在 collect: 之前", src.index('data.startswith("fmt:")') < src.index('if data.startswith("collect:")'))
 
+    print("\n[8] 排版：所有行都是两列（没有半行）")
+    text, kb = await B.format_factory_panel(UID)
+    widths = [len(row) for row in kb.inline_keyboard]
+    check("面板四行全两列", widths == [2, 2, 2, 2], widths)
+    check("面板不出现单格行", all(w == 2 for w in widths), widths)
+
+    q = await tap("fmt:c:platform:android")
+    if q.edited:
+        mark = q.edited[0][1].get("reply_markup")
+        widths2 = [len(row) for row in mark.inline_keyboard]
+        check("平台页除末行外都是两列", all(w == 2 for w in widths2[:-1]), widths2)
+        check("平台页末行只有返回", widths2[-1] == 1, widths2)
+        check("平台页行数被压到 5 以内", len(widths2) <= 5, widths2)
+
+    from subs_list import format_picker, format_platform_picker
+    _t, kb_plat = format_picker(title="x", action="sub:fmt", target_id=1, back_action="sub:back:1")
+    widths3 = [len(row) for row in kb_plat.inline_keyboard]
+    check("一级格式菜单两列", all(w == 2 for w in widths3[:-1]), widths3)
+    _t, kb_cli = format_platform_picker(title="x", action="sub:fmt", target_id=1, platform="android", back_action="sub:fmt:1")
+    widths4 = [len(row) for row in kb_cli.inline_keyboard]
+    check("客户端菜单两列", all(w == 2 for w in widths4[:-1]), widths4)
+
     print(f"\n=== 格式工厂：{len(PASS)} 通过 / {len(FAIL)} 失败 ===")
     if FAIL:
         for n in FAIL:

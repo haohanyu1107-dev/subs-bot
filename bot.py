@@ -1430,16 +1430,16 @@ async def format_factory_panel(user_id: int) -> tuple[str, InlineKeyboardMarkup]
         "· <b>📋 全部格式</b> → 一次拿全格式 txt，换客户端时不用回来"
         "</blockquote>"
     )
-    rows: list[list[InlineKeyboardButton]] = [
-        [InlineKeyboardButton("✨ 智能适配（推荐）", callback_data="fmt:c:smart")],
+    # 2026-11-28：四行全两列（此前 1/2/2/1/1/2 混排，用户截图反馈参差）。
+    rows: list[list[InlineKeyboardButton]] = [[
+        InlineKeyboardButton("✨ 智能适配（推荐）", callback_data="fmt:c:smart"),
+        InlineKeyboardButton("📋 全部格式（txt）", callback_data="fmt:all"),
+    ]]
+    platform_btns = [
+        InlineKeyboardButton(group_name, callback_data=f"fmt:c:platform:{platform}")
+        for platform, (group_name, _items) in AB.FORMAT_PLATFORMS.items()
     ]
-    for platform, (group_name, _items) in AB.FORMAT_PLATFORMS.items():
-        cb = f"fmt:c:platform:{platform}"
-        if rows and len(rows[-1]) == 1:
-            rows[-1].append(InlineKeyboardButton(group_name, callback_data=cb))
-        else:
-            rows.append([InlineKeyboardButton(group_name, callback_data=cb)])
-    rows.append([InlineKeyboardButton("📋 全部格式（txt）", callback_data="fmt:all")])
+    rows += [platform_btns[i:i + 2] for i in range(0, len(platform_btns), 2)]
     rows.append([
         InlineKeyboardButton("🧩 节点合集", callback_data="collect:home"),
         InlineKeyboardButton("🏠 主菜单", callback_data="list:home"),

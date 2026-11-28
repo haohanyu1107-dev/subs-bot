@@ -72,6 +72,16 @@ def format_label(kind: str) -> str:
     return L("FORMAT_LABELS").get(normalize_format(key), kind)
 TEMP_FLAG_KEY = "temp"
 
+def _two_col_with_back(flat: list[InlineKeyboardButton], back: InlineKeyboardButton) -> list[list[InlineKeyboardButton]]:
+    """两列网格；奇数个时把「返回」补进最后一格，避免出现半行。"""
+    rows = [flat[i:i + 2] for i in range(0, len(flat), 2)]
+    if rows and len(rows[-1]) == 1:
+        rows[-1].append(back)
+    else:
+        rows.append([back])
+    return rows
+
+
 def format_picker(
     *,
     title: str,
@@ -84,24 +94,19 @@ def format_picker(
         f"🎯 <b>{html.escape(title)}</b>",
         "<i>先选择设备类型，再选择客户端。</i>",
     ]
-    rows: list[list[InlineKeyboardButton]] = [[
-        InlineKeyboardButton(
-            "✨ 智能适配（推荐）",
-            callback_data=f"{action}:{target_id}:smart",
-        )
-    ]]
+    # 2026-11-28：按钮改成两列网格（此前一行一个平台，和「智能适配」混排后参差）。
+    flat: list[InlineKeyboardButton] = [
+        InlineKeyboardButton("✨ 智能适配（推荐）", callback_data=f"{action}:{target_id}:smart"),
+    ]
     for platform, (group_name, items) in AB.FORMAT_PLATFORMS.items():
         lines.append("")
         lines.append(f"<b>{group_name}</b>")
         labels = " · ".join(html.escape(label) for _key, label, _desc in items)
         lines.append(f"<i>{labels}</i>")
-        rows.append([
-            InlineKeyboardButton(
-                group_name,
-                callback_data=f"{action}:{target_id}:platform:{platform}",
-            )
-        ])
-    rows.append([InlineKeyboardButton("⬅️ 返回", callback_data=back_action)])
+        flat.append(InlineKeyboardButton(
+            group_name, callback_data=f"{action}:{target_id}:platform:{platform}",
+        ))
+    rows = _two_col_with_back(flat, InlineKeyboardButton("⬅️ 返回", callback_data=back_action))
     return "\n".join(lines), InlineKeyboardMarkup(rows)
 
 def format_platform_picker(
@@ -122,18 +127,14 @@ def format_platform_picker(
         f"<b>{html.escape(group_name)}</b>",
         "<i>选择客户端，点一下即生成对应格式的链接。</i>",
     ]
-    rows: list[list[InlineKeyboardButton]] = []
+    # 2026-11-28：客户端按钮同样两列（安卓 8 个 → 4 行，iOS 7 个 → 4 行）。
+    flat: list[InlineKeyboardButton] = []
     for key, label, desc in items:
         lines.append(f"· <b>{html.escape(label)}</b> <i>{html.escape(desc)}</i>")
-        rows.append([
-            InlineKeyboardButton(
-                label,
-                callback_data=f"{action}:{target_id}:{format_key(key)}",
-            )
-        ])
-    rows.append([
-        InlineKeyboardButton("⬅️ 返回平台", callback_data=back_action),
-    ])
+        flat.append(InlineKeyboardButton(
+            label, callback_data=f"{action}:{target_id}:{format_key(key)}",
+        ))
+    rows = _two_col_with_back(flat, InlineKeyboardButton("⬅️ 返回平台", callback_data=back_action))
     return "\n".join(lines), InlineKeyboardMarkup(rows)
 
 def aggregate_picker() -> tuple[str, InlineKeyboardMarkup]:
