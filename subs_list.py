@@ -419,7 +419,13 @@ def detail_text(
     sub: dict[str, Any],
     idx: int,
     nodes: list[dict[str, Any]] | None = None,
+    extra: str = "",
 ) -> str:
+    """订阅详情正文。
+
+    ``extra`` 是调用方追加的一段补充（目前用于刷新后带回的国内测速小结），
+    放在末尾的原始链接之前 —— 链接永远是最后一行，用户闭眼点得着。
+    """
     if nodes is None:
         nodes = _parent("nodes_of")(sub)
     used = eff_used(sub)
@@ -482,33 +488,43 @@ def detail_text(
         ev_line = _parent("error_evidence_line")(sub)
         if ev_line:
             lines.append(ev_line)
+    if extra:
+        lines.extend(["", extra])
     url = html.escape(str(sub['url']), quote=True)
     lines.extend(["", f'<a href="{url}">🔗 原始订阅链接</a>'])
     return "\n".join(lines)
 
 def detail_keyboard(sub_id: int, page: int = 0, node_count: int = 0) -> InlineKeyboardMarkup:
-    """订阅详情面板：与 @haohan_subbot 完全一致的 5 行 × 2 布局。"""
-    node_label = f"📦 节点列表 · {node_count}" if node_count else "📦 节点列表"
+    """订阅详情面板：固定 6 行 × 2 列网格。
+
+    排版（见 kbd.py）：同一个键盘里每行都是 2 个按钮，Telegram 行内等分宽度，
+    于是两列在整张键盘内是一条竖线。动作按「看 → 测 → 改 → 管 → 退」分组排，
+    同类相邻，肌肉记忆不用每次重找。
+
+    2026-11-28：把「📶 延迟测试」换成「🚀 网速测试」——按钮点下去跑的是国内
+    镜像真实下载测速（speed_real.speed_probe），不再只报 TCP 握手耗时。
+    """
+    node_label = f"📦 节点·{node_count}" if node_count else "📦 节点列表"
     rows = [
         [
             InlineKeyboardButton("🔄 刷新订阅", callback_data=f"sub:refresh:{sub_id}:{page}"),
+            InlineKeyboardButton("🚀 网速测试", callback_data=f"sub:ping:{sub_id}"),
+        ],
+        [
+            InlineKeyboardButton(node_label, callback_data=f"sub:vn:{sub_id}:{page}:0"),
+            InlineKeyboardButton("🔍 入口/出口", callback_data=f"sub:exit:{sub_id}"),
+        ],
+        [
             InlineKeyboardButton("✏️ 重命名", callback_data=f"sub:rename:{sub_id}:{page}"),
+            InlineKeyboardButton("🔗 短链", callback_data=f"sub:short:{sub_id}"),
         ],
         [
             InlineKeyboardButton("✍️ 设置流量", callback_data=f"sub:setflow:{sub_id}:{page}"),
             InlineKeyboardButton("📅 设置到期", callback_data=f"sub:setexp:{sub_id}:{page}"),
         ],
         [
-            InlineKeyboardButton("🔗 短链", callback_data=f"sub:short:{sub_id}"),
-            InlineKeyboardButton("📶 延迟测试", callback_data=f"sub:ping:{sub_id}"),
-        ],
-        [
             InlineKeyboardButton("🔄 换链接", callback_data=f"sub:editurl:{sub_id}:{page}"),
             InlineKeyboardButton("🔑 重置令牌", callback_data=f"sub:tokenask:{sub_id}:{page}"),
-        ],
-        [
-            InlineKeyboardButton("🔍 入口/出口", callback_data=f"sub:exit:{sub_id}"),
-            InlineKeyboardButton(node_label, callback_data=f"sub:vn:{sub_id}:{page}:0"),
         ],
         [
             InlineKeyboardButton("🗑 删除订阅", callback_data=f"sub:delask:{sub_id}:{page}"),
@@ -518,7 +534,14 @@ def detail_keyboard(sub_id: int, page: int = 0, node_count: int = 0) -> InlineKe
     return InlineKeyboardMarkup(rows)
 
 def list_keyboard(page: int, total: int, page_size: int = 8, items: list[tuple[int, dict[str, Any]]] | None = None) -> InlineKeyboardMarkup:
+    """订阅列表键盘：列表区每行 1 个全宽按钮，动作区固定 2 列。
+
+    翻页原来是一行 3 个（⬅️ / 页码 / ➡️），夹在 1 列列表与 2 列动作区之间，
+    三个宽度都不同，看着最乱。改成固定两格：左「上一页」右「下一页」，
+    页码挪到标题里（标题本来就写着 第 n/m 页），越界那侧点了原地不动。
+    """
     pages = max(1, (total + page_size - 1) // page_size)
+    page = max(0, min(int(page or 0), pages - 1))
     rows: list[list[InlineKeyboardButton]] = []
     if items:
         for display_idx, sub in items:
@@ -528,13 +551,11 @@ def list_keyboard(page: int, total: int, page_size: int = 8, items: list[tuple[i
                     callback_data=f"sub:open:{int(sub['id'])}:{page}",
                 )
             ])
-    nav = []
-    if page > 0:
-        nav.append(InlineKeyboardButton("⬅️", callback_data=f"list:page:{page-1}"))
-    nav.append(InlineKeyboardButton(f"📄 {page+1}/{pages}", callback_data="noop"))
-    if page + 1 < pages:
-        nav.append(InlineKeyboardButton("➡️", callback_data=f"list:page:{page+1}"))
-    rows.append(nav)
+    if pages > 1:
+        rows.append([
+            InlineKeyboardButton("⬅️ 上一页", callback_data=f"list:page:{max(0, page - 1)}"),
+            InlineKeyboardButton("下一页 ➡️", callback_data=f"list:page:{min(pages - 1, page + 1)}"),
+        ])
     # 2026-10-25：去掉与底部常驻键盘重复的「更新所有」（底部已有），
     # 只保留列表页专属的「跳转页」与「主菜单」。
     rows.append([

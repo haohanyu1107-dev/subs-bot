@@ -142,9 +142,11 @@ import probe_page as PP
 from probe_limiter import PROBE_LIMITER
 from subs_features import (
     ProbeResult,
+    fmt_speed,
     format_probe_report,
     parse_rule_command,
     probe_nodes,
+    speed_summary_line,
 )
 import guard_ext as guardx
 import speed_real as SPR
@@ -293,10 +295,12 @@ MAIN_KB = ReplyKeyboardMarkup(
     [
         ["📦 订阅列表", "🟠 临期列表"],
         ["📦 聚合订阅", "🔄 更新所有"],
-        ["♻️ 撤销删除", "🧩 单节点合集"],
-        ["🔑 重置令牌", "🛡 去广告"],
-        ["🚦 分流规则", "🧩 格式列表"],
-        ["📶 延迟测试", "🔐 订阅安全"],
+        # 2026-11-28：每格统一「emoji + 空格 + 4 个汉字」，两列等宽（见 kbd.py）。
+        # 宽度不齐时 Telegram 会按各自文字宽度排，右列看着像锯齿。
+        ["♻️ 撤销删除", "🧩 节点合集"],
+        ["🔑 重置令牌", "🛡️ 广告过滤"],
+        ["🚦 分流规则", "📑 格式列表"],
+        ["🚀 网速测试", "🔐 订阅安全"],
         ["👥 授权管理", "❓ 帮助菜单"],
     ],
     resize_keyboard=True,
@@ -323,6 +327,11 @@ def keyboard_menu_texts() -> set[str]:
 MENU_TEXT_EXTRA = frozenset({
     "📋 订阅列表", "⏳ 临期列表", "🔗 短链", "📦 导出", "📤 导出链接",
     "帮助", "合集", "分流", "格式", "授权", "订阅锁", "lock",
+    # 2026-11-28 底部键盘改名后，旧叫法必须继续可点：
+    # 老用户在聊天记录里点旧按钮、或用旧快捷语打字，都不该变成「没反应」。
+    "🧩 单节点合集", "单节点合集", "🛡 去广告", "去广告",
+    "📶 延迟测试", "延迟测试", "🧩 格式列表", "📑 格式列表",
+    "🚀 网速测试", "网速测试", "🛡️ 广告过滤", "广告过滤",
 })
 
 
@@ -796,25 +805,120 @@ async def render_rules(user_id: int, sub_id: int) -> tuple[str, InlineKeyboardMa
     lines.append("")
     lines.append("<i>规则只影响输出，不会删除原订阅节点。</i>")
     return "\n".join(lines), _rule_keyboard(rules, sub_id)
-# 真实测速是否生效（供报告文案区分 TCP probe / 真出网）
+# 真实测速是否生效（旧字段：其它模块/报告还在读它，判定统一走 probe_mode()）
 REAL_MODE = {"on": False}
+
+# 刷新单条订阅时抽几个节点测速；批量更新后最多抽多少个节点做「网速抽样」
+SPEED_REFRESH_SAMPLE = int(os.getenv("SPEED_REFRESH_SAMPLE", "6") or 6)
+SPEED_OVERVIEW_MAX = int(os.getenv("SPEED_OVERVIEW_MAX", "12") or 12)
+
+
+def probe_mode() -> str:
+    """报告用模式：内核可用就是 speed（国内源真实下载），否则 tcp。
+
+    2026-11-28：以前看 REAL_MODE["on"]（上一次是否成功过），一次失败就把后面
+    所有报告降级成 TCP 延迟，用户以为节点只能握手。现在只看内核可用性，
+    测不动就照实显示红灯，不用 TCP 数字替代网速。
+    """
+    try:
+        return "speed" if SPR.available() else "tcp"
+    except Exception:  # noqa: BLE001
+        return "tcp"
+
+
 async def run_latency_test(
     nodes: list[dict[str, Any]],
-    timeout: float = 2.5,
+    timeout: float | None = None,
+    batch: int | None = None,
 ) -> list[ProbeResult]:
-    """真实出网测速优先：mihomo 内核逐节点开 socks 监听，curl 经代理打 204。
-    只有内核不可用、或整批全失败时才回退到 TCP 连接探测（此时报告会标注 TCP）。
+    """国内真实网速测试：mihomo 逐节点开 socks 监听，curl 从国内镜像下 8 MiB 量下行。
+
+    2026-11-28 之前这里只取 TTFB（gstatic 204 的 time_total）——那是握手往返，
+    不是网速；用户看到「12 ms」却拉不动视频就是这个原因。现在量真实下行字节/秒
+    （speed_real.speed_probe）。内核不可用才退回 TCP 连接探测，报告会明示未验证。
     """
     if SPR.available():
         try:
-            results = await SPR.real_probe(nodes)
-            if any(r.ok for r in results):
-                REAL_MODE["on"] = True
-                return results
+            results = await SPR.speed_probe(
+                nodes,
+                timeout=timeout or SPR.SPEED_MAX_TIME,
+                batch=batch,
+            )
+            REAL_MODE["on"] = any(r.ok for r in results)
+            return results
         except Exception as exc:  # noqa: BLE001
-            log.warning("真实测速失败，回退 TCP: %s", exc)
+            log.warning("真实测速异常，回退 TCP: %s", exc)
     REAL_MODE["on"] = False
-    return await probe_nodes(nodes, timeout=timeout)
+    return await probe_nodes(nodes, timeout=timeout or 2.5)
+
+
+async def speed_overview(
+    plan: list[tuple[str, list[dict[str, Any]]]],
+    *,
+    per_sub: int = 1,
+    limit: int | None = None,
+    batch: int | None = None,
+) -> str:
+    """按订阅抽样跑一次国内真实测速，返回「每条订阅最快节点」的小结。
+
+    plan 是 [(订阅名, 节点列表)]。抽样规则：每条订阅取前 per_sub 个节点，总数
+    不超过 limit —— 真实下载既慢又烧配额，抽样只为回答「哪条订阅现在更快」。
+    任何异常都被吃掉：更新订阅的主体结论不能因为测速失败而丢失。
+    """
+    try:
+        if not SPR.available():
+            return ""
+    except Exception:  # noqa: BLE001
+        return ""
+    cap = int(limit or SPEED_OVERVIEW_MAX)
+    sampled: list[dict[str, Any]] = []
+    owner: dict[str, str] = {}
+    for sub_name, nodes in plan:
+        taken = 0
+        for node in nodes or []:
+            name = str(node.get("name") or "")
+            # 同名节点在测速结果里会互相覆盖，重复的直接跳过（先来先得）
+            if not name or name in owner:
+                continue
+            if len(sampled) >= cap:
+                break
+            owner[name] = str(sub_name)
+            sampled.append(node)
+            taken += 1
+            if taken >= per_sub:
+                break
+        if len(sampled) >= cap:
+            break
+    if not sampled:
+        return ""
+    try:
+        results = await run_latency_test(sampled, batch=batch)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("测速抽样失败（不影响更新结果）: %s", exc)
+        return ""
+    best: dict[str, ProbeResult] = {}
+    for result in results:
+        if not result.ok or not result.down_bps:
+            continue
+        name = owner.get(result.node_name)
+        if not name:
+            continue
+        current = best.get(name)
+        if current is None or float(result.down_bps or 0) > float(current.down_bps or 0):
+            best[name] = result
+    if not best:
+        return f"🚀 <i>网速抽样：{len(sampled)} 个节点都没测到有效速率（节点或线路问题，可点单条详情看原因）。</i>"
+    ranked = sorted(best.items(), key=lambda kv: float(kv[1].down_bps or 0), reverse=True)
+    lines = [f"🚀 <b>网速抽样（国内源 · {len(sampled)} 个节点）</b>"]
+    for sub_name, result in ranked[:8]:
+        latency = f" · {result.latency_ms:.0f} ms" if result.latency_ms else ""
+        lines.append(
+            f"· {html.escape(sub_name[:18])} — {fmt_speed(result.down_bps)}{latency}"
+            f" · <i>{html.escape(result.node_name[:18])}</i>"
+        )
+    if len(ranked) > 8:
+        lines.append(f"<i>另有 {len(ranked) - 8} 条订阅未展开，可在订阅详情里单条测速</i>")
+    return "\n".join(lines)
 def _snapshot(nodes: list[dict[str, Any]]) -> dict[str, str]:
     return {
         "|".join(
@@ -1518,6 +1622,21 @@ async def run_update_all(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     pending = [s for s in failed + drained + expired if not subscription_deletable(s)]
     if pending:
         stats += "\n\n❔ 疑似失效 / 刚过期（需人工确认，不进一键删除）\n" + subscription_review_text(subs, pending)
+    # 2026-11-28：更新不是只把节点抄下来 —— 顺手对正常订阅抽样跑一次国内真实测速，
+    # 把「现在哪条订阅真能跑、多快」直接写进结论，用户不用再点一次测速。
+    # 只测 groups['valid']，抽样在 speed_overview 内部限流；测速异常不影响上面的统计。
+    try:
+        plan = [
+            (str(s.get("name") or "未命名"), await nodes_with_rules(user_id, s))
+            for s in valid
+        ]
+        speed_note = await speed_overview(plan) if plan else ""
+    except Exception as exc:  # noqa: BLE001
+        log.warning("更新后测速抽样失败（不影响更新结果）: %s", exc)
+        speed_note = ""
+    if speed_note:
+        stats += "\n\n" + speed_note
+
     # 2026-11-15：与 Node bot 对齐 —— 更新完成后**固定**给「🗑 删除 / ↩️ 暂不删除」两个按钮，
     # 没有可删项时删除按钮写「删除 0 条」并说明原因，用户不必自己先判断有没有失效订阅。
     failed, drained = deletable, []
@@ -1528,11 +1647,13 @@ async def run_update_all(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                                  callback_data="upd:delfailed"),
             InlineKeyboardButton("↩️ 暂不删除", callback_data="upd:keepfailed"),
         ],
+        # 2026-11-28：固定 2/2/1（见 kbd.py）—— 原来中间那行只放 1 个按钮，
+        # 上下都是 2 格，视觉上像错位；动作并成一行、主菜单独占末行。
         [
             InlineKeyboardButton("🩺 失效节点明细", callback_data="upd:deadnodes"),
+            InlineKeyboardButton("📦 订阅列表", callback_data="list:page:0"),
         ],
         [
-            InlineKeyboardButton("📦 订阅列表", callback_data="list:page:0"),
             InlineKeyboardButton("🏠 主菜单", callback_data="list:home"),
         ],
     ])
@@ -2259,7 +2380,7 @@ async def cmd_ping(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         try:
             results = await run_latency_test(nodes)
             await status.edit_text(
-                format_probe_report(results, mode=("real" if REAL_MODE["on"] else "tcp")),
+                format_probe_report(results, mode=probe_mode()),
                 parse_mode=ParseMode.HTML,
                 reply_markup=MAIN_KB,
                 disable_web_page_preview=True,
@@ -2691,13 +2812,15 @@ async def cmd_collect(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         f"<i>共 {len(nodes)} 个节点（原始 {len(rows)} 条，已自动去重）</i>\n",
         "<i>选择客户端后生成对应格式的固定链接；新增节点后无需换链接。</i>",
     ]
+    # 2026-11-28：固定 2/2/2/1（见 kbd.py）—— 除最后一行外每行都是 2 格，
+    # Telegram 才把两列排成一条竖线；原来 1/2/2/1/1 会看出错位。
     kb = InlineKeyboardMarkup([
-        [InlineKeyboardButton("🎯 选择客户端格式", callback_data="collect:pick")],
-        [InlineKeyboardButton("📋 节点清单", callback_data="collect:list"),
-         InlineKeyboardButton("🔄 刷新去重", callback_data="collect:dedup")],
-        [InlineKeyboardButton("📶 延迟测试/清理", callback_data="collect:probe"),
-         InlineKeyboardButton("🗑 清空合集", callback_data="collect:clear")],
-        [InlineKeyboardButton("🔍 查入口/出口", callback_data="sub:exit:0")],
+        [InlineKeyboardButton("🎯 选择客户端格式", callback_data="collect:pick"),
+         InlineKeyboardButton("📋 节点清单", callback_data="collect:list")],
+        [InlineKeyboardButton("🔄 刷新去重", callback_data="collect:dedup"),
+         InlineKeyboardButton("🚀 测速/清理", callback_data="collect:probe")],
+        [InlineKeyboardButton("🗑 清空合集", callback_data="collect:clear"),
+         InlineKeyboardButton("🔍 查入口/出口", callback_data="sub:exit:0")],
         [InlineKeyboardButton("🏠 主菜单", callback_data="list:home")],
     ])
     await update.effective_message.reply_html("\n".join(lines), reply_markup=kb, disable_web_page_preview=True)
@@ -3811,7 +3934,7 @@ async def _on_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE) 
                 rows_kb.append([InlineKeyboardButton("🧹 清理死节点", callback_data="collect:clean")])
             rows_kb.append([InlineKeyboardButton("⬅️ 返回订阅", callback_data=f"sub:open:{sub_id}:0")])
             await q.edit_message_text(
-                format_probe_report(results, mode=("real" if REAL_MODE["on"] else "tcp")),
+                format_probe_report(results, mode=probe_mode()),
                 parse_mode=ParseMode.HTML,
                 reply_markup=InlineKeyboardMarkup(rows_kb),
                 disable_web_page_preview=True,
@@ -4022,7 +4145,7 @@ async def _on_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE) 
                     rows_kb.append([InlineKeyboardButton("🧹 清理死节点", callback_data="collect:clean")])
                 rows_kb.append([InlineKeyboardButton("⬅️ 返回合集", callback_data="collect:home")])
                 await q.edit_message_text(
-                    format_probe_report(results, mode=("real" if REAL_MODE["on"] else "tcp")),
+                    format_probe_report(results, mode=probe_mode()),
                     parse_mode=ParseMode.HTML,
                     reply_markup=InlineKeyboardMarkup(rows_kb),
                     disable_web_page_preview=True,
@@ -4344,9 +4467,18 @@ async def _on_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             return
         # 2026-11-25：refresh_sub 真去抓源站，最长 25s。先应答，
         # 否则 Telegram 会一直转圈，用户以为按钮没生效。
-        await _answer_quiet(q, "🔄 正在刷新…")
+        await _answer_quiet(q, "🔄 正在刷新并测速…")
         sub = await refresh_sub(user_id, sub, rename=True)
         nodes = await nodes_with_rules(user_id, sub)
+        # 2026-11-28：刷新成功就顺手抽样测速（国内源真实下行），结论写进详情正文；
+        # 测速失败只记日志 —— 刷新本身的结果照常显示。
+        extra = ""
+        if nodes and not sub.get("last_error"):
+            try:
+                results = await run_latency_test(nodes[:SPEED_REFRESH_SAMPLE])
+                extra = speed_summary_line(results)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("刷新后测速失败（不影响刷新结果）: %s", exc)
         # find display index
         subs = await store.list_subs(user_id)
         idx = next((i for i, s in enumerate(subs, 1) if int(s["id"]) == sub_id), sub_id)
@@ -4355,7 +4487,7 @@ async def _on_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         # 用户就收到一条「⚠️ 操作失败」。这里按结果给出准确提示。
         try:
             await q.edit_message_text(
-                detail_text(sub, idx, nodes),
+                detail_text(sub, idx, nodes, extra=extra),
                 parse_mode=ParseMode.HTML,
                 reply_markup=detail_keyboard(sub_id, page, len(nodes)),
                 disable_web_page_preview=True,
@@ -4369,7 +4501,7 @@ async def _on_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             else:
                 await _answer_quiet(q, "已刷新 · 内容无变化")
             return
-        await _answer_quiet(q, "已刷新")
+        await _answer_quiet(q, "已刷新 · 已测速" if extra else "已刷新")
         return
     if data.startswith("sub:rename:"):
         parts = data.split(":")
@@ -5685,7 +5817,7 @@ BOT_COMMANDS: list[tuple[str, str]] = [
     ("i", "切换内联结果排序方式"),
     ("ai", "批量测试 OpenAI 兼容 API 可用性"),
     ("rule", "管理订阅过滤、重命名和排序规则"),
-    ("ping", "测试订阅节点 TCP 延迟"),
+    ("ping", "国内源真实网速测试（真实下载，同 /speed）"),
     ("auto", "配置自动刷新和变化提醒"),
     ("token", "重置订阅访问令牌：让旧链接立即失效"),
     ("collect", "单节点合集：一键取聚合链接"),
@@ -5706,7 +5838,7 @@ BOT_COMMANDS: list[tuple[str, str]] = [
     ("merge", "把小订阅节点并入单节点合集"),
     ("menu", "回到主菜单"),
     ("soon", "查看临期订阅（同 /expire）"),
-    ("speed", "节点延迟测试（同 /ping）"),
+    ("speed", "订阅节点真实网速测试（国内源真实下载）"),
     ("panel", "查看 Web 面板地址"),
     ("help", "查看完整帮助"),
     ("agg", "聚合订阅链接（同 /export）"),

@@ -153,8 +153,11 @@ async def t_claim_share_atomic() -> None:
         claims = (await cur.fetchone())[0]
     ck(row["claimed_count"] == 1 and claims == 1,
        f"claimed_count={row['claimed_count']} / claims={claims} 未超发")
-    # 同一个用户重复领取：不报错、不扣份数
-    ok2, msg2, _ = await st.claim_share(code, 900)
+    # 同一个用户重复领取：不报错、不扣份数（用真正的赢家，不是写死的 900）
+    async with st.connection() as db:
+        cur = await db.execute("SELECT user_id FROM share_claims WHERE share_code=?", (code,))
+        winner = (await cur.fetchone())["user_id"]
+    ok2, msg2, _ = await st.claim_share(code, winner)
     ck(ok2 is True and "再次" in msg2, "已领过的人重复查看不报错")
     await st.close()
 

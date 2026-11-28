@@ -127,7 +127,7 @@ async def main():
     ok("if is_collect_sub(sub):" in src and "# 合集是虚拟订阅" in src, "自动循环跳过合集")
     ok('"collect:probe"' in src and 'action == "probe"' in src, "collect:probe 回调")
     ok('"collect:clean"' in src and 'action == "clean"' in src, "collect:clean 回调")
-    ok("📶 延迟测试/清理" in src, "面板按钮已加")
+    ok("🚀 测速/清理" in src, "面板按钮已加")
 
     # ── [7] 合集详情不挂错误 ──
     print("\n[7] 合集详情页状态")
