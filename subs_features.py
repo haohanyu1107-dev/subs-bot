@@ -416,7 +416,7 @@ def format_probe_report(results: list[ProbeResult], mode: str = "tcp") -> str:
     display_ok = sorted(ok, key=lambda item: item.latency_ms or 0)[:10]
     display_failed = failed[:5]
     lines = [
-        f"📶 <b>{'真实网速测试' if mode == 'real' else '延迟测试'}</b> — 成功 {len(ok)} / 失败 {len(failed)}",
+        f"📶 <b>{'真实外网延迟测试' if mode == 'real' else '延迟测试'}</b> — 成功 {len(ok)} / 失败 {len(failed)}",
         (f"<i>共测试 {len(results)} 个节点，"
          + ("经 mihomo 代理真实出网（HTTP 204 才计活），按端到端耗时升序。"
             if mode == "real" else "TCP 连接耗时按升序展示（未做真实出网验证）。")
