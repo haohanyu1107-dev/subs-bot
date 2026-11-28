@@ -496,14 +496,14 @@ def detail_text(
     return "\n".join(lines)
 
 def detail_keyboard(sub_id: int, page: int = 0, node_count: int = 0) -> InlineKeyboardMarkup:
-    """订阅详情面板：固定 6 行 × 2 列网格。
+    """订阅详情面板：6 行动作区（两列）+ 末行整宽「返回列表」。
 
-    排版（见 kbd.py）：同一个键盘里每行都是 2 个按钮，Telegram 行内等分宽度，
-    于是两列在整张键盘内是一条竖线。动作按「看 → 测 → 改 → 管 → 退」分组排，
-    同类相邻，肌肉记忆不用每次重找。
+    排版（见 kbd.py）：动作区每行 2 个按钮，Telegram 行内等分宽度，两列在整张键盘
+    里是一条竖线；末行「⬅️ 返回列表」独占整行，手指不会误触到「🗑 删除订阅」。
 
-    2026-11-28：按钮文案统一成「📶 延迟测试」——点下去经代理访问国内
-    generate_204 目标量真实延迟（speed_real.latency_probe），不是 TCP 握手耗时。
+    2026-11-28：「🧩 格式」与「🔗 短链」并列 —— 前者是这条订阅的格式取链
+    （sub:fmt，与 @haohan_subbot 的 linkfmt 同构），后者是通用短链；两者都只代理
+    本条订阅，不混入同账号其它订阅的节点。
     """
     node_label = f"📦 节点·{node_count}" if node_count else "📦 节点列表"
     rows = [
@@ -516,8 +516,12 @@ def detail_keyboard(sub_id: int, page: int = 0, node_count: int = 0) -> InlineKe
             InlineKeyboardButton("🔍 入口/出口", callback_data=f"sub:exit:{sub_id}"),
         ],
         [
-            InlineKeyboardButton("✏️ 重命名", callback_data=f"sub:rename:{sub_id}:{page}"),
+            InlineKeyboardButton("🧩 格式", callback_data=f"sub:fmt:{sub_id}"),
             InlineKeyboardButton("🔗 短链", callback_data=f"sub:short:{sub_id}"),
+        ],
+        [
+            InlineKeyboardButton("✏️ 重命名", callback_data=f"sub:rename:{sub_id}:{page}"),
+            InlineKeyboardButton("🔑 重置令牌", callback_data=f"sub:tokenask:{sub_id}:{page}"),
         ],
         [
             InlineKeyboardButton("✍️ 设置流量", callback_data=f"sub:setflow:{sub_id}:{page}"),
@@ -525,14 +529,14 @@ def detail_keyboard(sub_id: int, page: int = 0, node_count: int = 0) -> InlineKe
         ],
         [
             InlineKeyboardButton("🔄 换链接", callback_data=f"sub:editurl:{sub_id}:{page}"),
-            InlineKeyboardButton("🔑 重置令牌", callback_data=f"sub:tokenask:{sub_id}:{page}"),
+            InlineKeyboardButton("🗑 删除订阅", callback_data=f"sub:delask:{sub_id}:{page}"),
         ],
         [
-            InlineKeyboardButton("🗑 删除订阅", callback_data=f"sub:delask:{sub_id}:{page}"),
             InlineKeyboardButton("⬅️ 返回列表", callback_data=f"sub:back:{page}"),
         ],
     ]
     return InlineKeyboardMarkup(rows)
+
 
 def list_keyboard(page: int, total: int, page_size: int = 8, items: list[tuple[int, dict[str, Any]]] | None = None) -> InlineKeyboardMarkup:
     """订阅列表键盘：列表区每行 1 个全宽按钮，动作区固定 2 列。

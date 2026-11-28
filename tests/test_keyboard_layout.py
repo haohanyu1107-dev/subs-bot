@@ -89,16 +89,20 @@ def case_detail_keyboard():
     print("\n[3] 订阅详情键盘")
     kb = subs_list.detail_keyboard(7, 2, 12)
     rows = kbd.rows_of(kb)
-    check("固定 6 行", len(rows) == 6, str(len(rows)))
-    check("每行 2 个按钮", all(len(r) == 2 for r in rows), str([len(r) for r in rows]))
+    check("固定 7 行（6 行动作 + 1 行返回）", len(rows) == 7, str(len(rows)))
+    check("前 6 行每行 2 个按钮、末行 1 个",
+          [len(r) for r in rows[:-1]] == [2] * 6 and len(rows[-1]) == 1,
+          str([len(r) for r in rows]))
     check("过 kbd 网格校验", kbd.validate_grid(kb) == [], str(kbd.validate_grid(kb)))
     got = [d for d in datas(kb) if d]
     expect = [
         "sub:refresh:7:2", "sub:ping:7", "sub:vn:7:2:0", "sub:exit:7",
-        "sub:rename:7:2", "sub:short:7", "sub:setflow:7:2", "sub:setexp:7:2",
-        "sub:editurl:7:2", "sub:tokenask:7:2", "sub:delask:7:2", "sub:back:2",
+        "sub:fmt:7", "sub:short:7", "sub:rename:7:2", "sub:tokenask:7:2",
+        "sub:setflow:7:2", "sub:setexp:7:2", "sub:editurl:7:2", "sub:delask:7:2",
+        "sub:back:2",
     ]
     check("callback_data 与旧版逐条一致（换排版不动协议）", got == expect, f"{got}")
+    check("详情页有「🧩 格式」按钮", "🧩 格式" in labels(kb), str(labels(kb)))
     check("详情页按钮是「📶 延迟测试」", "📶 延迟测试" in labels(kb), str(labels(kb)))
     check("没有「🚀 网速测试」残留", "🚀 网速测试" not in labels(kb))
     kb0 = subs_list.detail_keyboard(7, 0, 0)

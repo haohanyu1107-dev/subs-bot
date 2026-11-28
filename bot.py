@@ -1402,49 +1402,38 @@ async def _send_collect_link(
     return True
 
 
-async def format_factory_panel(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
-    """格式工厂面板：看着像说明书，点一下真出链接。"""
-    nodes = await collect_nodes(user_id)
-    total = len(await store.list_temp(user_id))
-    base_host = PUBLIC_BASE_URL.replace("https://", "").replace("http://", "").rstrip("/")
-    if not nodes:
-        return (
-            "🎯 <b>格式工厂</b>\n\n"
-            "合集还是空的 —— 先往合集里放节点，格式链接才有内容。\n"
-            "<i>把节点链接直接发给 bot，会自动归进合集。</i>",
-            InlineKeyboardMarkup([
-                [InlineKeyboardButton("🧩 去合集添加节点", callback_data="collect:home")],
-                [InlineKeyboardButton("📦 订阅列表", callback_data="list:page:0"),
-                 InlineKeyboardButton("🏠 主菜单", callback_data="list:home")],
-            ]),
-        )
-    text = (
-        "🎯 <b>格式工厂</b>\n"
-        f"合集 <b>{total}</b> 条 · 有效 <b>{len(nodes)}</b> 个节点 · <i>{html.escape(base_host)}</i>\n\n"
-        "<i>点一个客户端格式，「合集」的该格式链接立刻给你；"
-        "合集以后加节点，链接不变。</i>\n\n"
-        "<b>取到链接之后</b>\n"
-        "<blockquote>"
-        "· <b>📋 复制订阅链接</b> → 粘进客户端导入\n"
-        "· <b>📱 二维码</b> → 手机扫码，不用输长串\n"
-        "· <b>📋 全部格式</b> → 一次拿全格式 txt，换客户端时不用回来"
-        "</blockquote>"
-    )
-    # 2026-11-28：四行全两列（此前 1/2/2/1/1/2 混排，用户截图反馈参差）。
-    rows: list[list[InlineKeyboardButton]] = [[
-        InlineKeyboardButton("✨ 智能适配（推荐）", callback_data="fmt:c:smart"),
-        InlineKeyboardButton("📋 全部格式（txt）", callback_data="fmt:all"),
-    ]]
-    platform_btns = [
-        InlineKeyboardButton(group_name, callback_data=f"fmt:c:platform:{platform}")
-        for platform, (group_name, _items) in AB.FORMAT_PLATFORMS.items()
+def formats_catalog() -> tuple[str, InlineKeyboardMarkup]:
+    """格式目录：说明有哪些格式、代码是什么，以及去哪里按对象取链接。
+
+    与 @haohan_subbot 的 formatsText() 同构 —— 全局入口只做「目录」。取链接的对象
+    是某一条订阅 / 聚合 / 合集，所以这里给的是入口指路 + 一个合集批量导出。
+
+    2026-11-28：旧实现直接产出「合集」的链接，对象错位（用户点了格式列表想拿的
+    是当前订阅的格式），已纠正为目录 + 三处入口指路。
+    """
+    total = sum(len(items) for _name, items in AB.FORMAT_PLATFORMS.values())
+    lines = [
+        f"📦 <b>可用格式 · {total} 种</b>",
+        "<i>取链接先选对象：订阅详情点「🧩 格式」· 聚合点「📦 聚合订阅」· "
+        "合集点「🎯 选择客户端格式」</i>",
     ]
-    rows += [platform_btns[i:i + 2] for i in range(0, len(platform_btns), 2)]
-    rows.append([
-        InlineKeyboardButton("🧩 节点合集", callback_data="collect:home"),
-        InlineKeyboardButton("🏠 主菜单", callback_data="list:home"),
-    ])
-    return text, InlineKeyboardMarkup(rows)
+    for group_name, items in AB.FORMAT_PLATFORMS.values():
+        lines.append("")
+        lines.append(f"<b>{html.escape(group_name)}</b>")
+        for key, label, desc in items:
+            lines.append(
+                f"· <b>{html.escape(label)}</b> <i>{html.escape(desc)}</i>  "
+                f"<code>{html.escape(key)}</code>"
+            )
+    lines.append("")
+    lines.append("<i>同一格式在不同客户端共用一份渲染；每条链接只代理它自己的对象。</i>")
+    kb = InlineKeyboardMarkup(
+        [[
+            InlineKeyboardButton("📋 合集全格式（txt）", callback_data="fmt:all"),
+            InlineKeyboardButton("🏠 主菜单", callback_data="list:home"),
+        ]]
+    )
+    return "\n".join(lines), kb
 
 
 async def build_format_bundle(user_id: int) -> tuple[str, str]:
@@ -1475,13 +1464,15 @@ async def build_format_bundle(user_id: int) -> tuple[str, str]:
 
 
 async def cmd_formats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """格式工厂：/formats —— 点格式直接出链接，不再是静态说明书。"""
+    """格式目录：/formats —— 列出全部格式与代码，取链接到具体对象里点「格式」。"""
     if await deny(update):
         return
-    text, kb = await format_factory_panel(update.effective_user.id)
+    text, kb = formats_catalog()
     await update.effective_message.reply_html(
         text, reply_markup=kb, disable_web_page_preview=True
     )
+
+
 async def cmd_list(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if await deny(update):
         return
@@ -4338,8 +4329,8 @@ async def _on_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     if data.startswith("fmt:"):
         parts = data.split(":")
         if data == "fmt:home" or data == "fmt:all":
-            await __answer_cb(q, "打包中…" if data == "fmt:all" else "格式工厂")
-            text, kb = await format_factory_panel(user_id)
+            await __answer_cb(q, "打包中…" if data == "fmt:all" else "格式目录")
+            text, kb = formats_catalog()
             with suppress(Exception):
                 await q.edit_message_text(text, parse_mode=ParseMode.HTML,
                                           reply_markup=kb, disable_web_page_preview=True)
