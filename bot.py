@@ -3,6 +3,7 @@ import asyncio
 import base64
 import hashlib
 import html
+import io
 import json
 import logging
 import os
@@ -1353,12 +1354,133 @@ async def cmd_route(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             "<i>到客户端里「更新」一下订阅即可生效</i>"
         )
     await update.effective_message.reply_html(msg, reply_markup=MAIN_KB, disable_web_page_preview=True)
+async def _collect_token(user_id: int) -> str:
+    """合集短链用的 per-user 访问令牌（SEC-02）。"""
+    return await store.get_or_create_agg_token(user_id)
+
+
+async def _send_collect_link(
+    q,
+    user_id: int,
+    client: str,
+    *,
+    back_label: str,
+    back_callback: str,
+) -> bool:
+    """给「合集」生成指定格式的短链并回到会话里。返回 False 表示合集为空/该格式无节点。"""
+    nodes = await collect_nodes(user_id)
+    if not nodes:
+        await __answer_cb(q, "合集为空", show_alert=True)
+        return False
+    kind = normalize_format(client)
+    size = len(render_nodes(nodes, kind)) if client != "smart" else 1
+    title = format_label(client)
+    if not size:
+        await __answer_cb(q, f"{title} 无可用节点", show_alert=True)
+        return False
+    token = await _collect_token(user_id)
+    target = collect_smart_url(token) if client == "smart" else collect_url(token, kind)
+    code = await store.create_short(user_id, target)
+    short = f"{PUBLIC_BASE_URL}/s/{code}"
+    text = short_result_text(
+        label=title,
+        scope=COLLECT_NAME,
+        subtitle=f"共 {len(nodes)} 个节点，新增节点后链接不变。",
+        short=short,
+        client=client,
+        deeplink_name=COLLECT_NAME,
+    )
+    with suppress(Exception):
+        await q.message.reply_html(
+            text,
+            reply_markup=short_result_markup(
+                short=short, short_code=code,
+                back_label=back_label, back_callback=back_callback,
+            ),
+            disable_web_page_preview=True,
+        )
+    return True
+
+
+async def format_factory_panel(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
+    """格式工厂面板：看着像说明书，点一下真出链接。"""
+    nodes = await collect_nodes(user_id)
+    total = len(await store.list_temp(user_id))
+    base_host = PUBLIC_BASE_URL.replace("https://", "").replace("http://", "").rstrip("/")
+    if not nodes:
+        return (
+            "🎯 <b>格式工厂</b>\n\n"
+            "合集还是空的 —— 先往合集里放节点，格式链接才有内容。\n"
+            "<i>把节点链接直接发给 bot，会自动归进合集。</i>",
+            InlineKeyboardMarkup([
+                [InlineKeyboardButton("🧩 去合集添加节点", callback_data="collect:home")],
+                [InlineKeyboardButton("📦 订阅列表", callback_data="list:page:0"),
+                 InlineKeyboardButton("🏠 主菜单", callback_data="list:home")],
+            ]),
+        )
+    text = (
+        "🎯 <b>格式工厂</b>\n"
+        f"合集 <b>{total}</b> 条 · 有效 <b>{len(nodes)}</b> 个节点 · <i>{html.escape(base_host)}</i>\n\n"
+        "<i>点一个客户端格式，「合集」的该格式链接立刻给你；"
+        "合集以后加节点，链接不变。</i>\n\n"
+        "<b>取到链接之后</b>\n"
+        "<blockquote>"
+        "· <b>📋 复制订阅链接</b> → 粘进客户端导入\n"
+        "· <b>📱 二维码</b> → 手机扫码，不用输长串\n"
+        "· <b>📋 全部格式</b> → 一次拿全格式 txt，换客户端时不用回来"
+        "</blockquote>"
+    )
+    rows: list[list[InlineKeyboardButton]] = [
+        [InlineKeyboardButton("✨ 智能适配（推荐）", callback_data="fmt:c:smart")],
+    ]
+    for platform, (group_name, _items) in AB.FORMAT_PLATFORMS.items():
+        cb = f"fmt:c:platform:{platform}"
+        if rows and len(rows[-1]) == 1:
+            rows[-1].append(InlineKeyboardButton(group_name, callback_data=cb))
+        else:
+            rows.append([InlineKeyboardButton(group_name, callback_data=cb)])
+    rows.append([InlineKeyboardButton("📋 全部格式（txt）", callback_data="fmt:all")])
+    rows.append([
+        InlineKeyboardButton("🧩 节点合集", callback_data="collect:home"),
+        InlineKeyboardButton("🏠 主菜单", callback_data="list:home"),
+    ])
+    return text, InlineKeyboardMarkup(rows)
+
+
+async def build_format_bundle(user_id: int) -> tuple[str, str]:
+    """全部格式的短链打包成 txt（filename, content）。合集为空时返回空 content。"""
+    nodes = await collect_nodes(user_id)
+    if not nodes:
+        return "", ""
+    token = await _collect_token(user_id)
+    stamp = time.strftime("%Y%m%d-%H%M")
+    see: set[str] = set()
+    lines = [
+        "# 单节点合集 · 全部格式链接",
+        f"# 生成于 {time.strftime('%Y-%m-%d %H:%M')} · 合集 {len(nodes)} 个有效节点",
+        "# 合集加节点不用换链，链接固定；贴进客户端即可导入",
+        "",
+        "格式\t键\t链接",
+    ]
+    for platform_items in (AB.FORMAT_PLATFORMS[k][1] for k in AB.FORMAT_PLATFORMS):
+        for key, label, _desc in platform_items:
+            kind = normalize_format(format_key(key))
+            if kind in see:
+                continue
+            see.add(kind)
+            target = collect_smart_url(token) if kind == "smart" else collect_url(token, kind)
+            code = await store.create_short(user_id, target)
+            lines.append(f"{label}\t{kind}\t{PUBLIC_BASE_URL}/s/{code}")
+    return f"合集-全部格式-{stamp}.txt", "\n".join(lines) + "\n"
+
+
 async def cmd_formats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """格式清单：/formats"""
+    """格式工厂：/formats —— 点格式直接出链接，不再是静态说明书。"""
     if await deny(update):
         return
+    text, kb = await format_factory_panel(update.effective_user.id)
     await update.effective_message.reply_html(
-        AB.formats_text(), reply_markup=MAIN_KB, disable_web_page_preview=True
+        text, reply_markup=kb, disable_web_page_preview=True
     )
 async def cmd_list(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if await deny(update):
@@ -1644,7 +1766,14 @@ async def sub_nodes_alive(sub, limit: int = 12, timeout: float = 2.5) -> tuple[b
         nodes = []
     if not nodes:
         return False, 0
-    sample = nodes[: max(1, int(limit))]
+    k = max(1, int(limit))
+    if len(nodes) <= k:
+        sample = list(nodes)
+    else:
+        # 等距抽样：大订阅开头可能整段都死（实测 108 节点的订阅前 8 个全超时，
+        # 扩样到 24 个仍有 5 个可连），不能只看前 limit 个。
+        step = len(nodes) / k
+        sample = [nodes[int(i * step)] for i in range(k)]
     try:
         results = await SPR.latency_probe(sample, timeout=timeout, batch=8, samples=1)
     except Exception:  # noqa: BLE001
@@ -3921,7 +4050,7 @@ async def _on_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     user_id = update.effective_user.id if update.effective_user else 0
     # 2026-11-27：导航类回调一律取消等待中的输入。用户点「返回/列表/详情」后
     # 随手发的一句话，不该再被当成上一个面板要的流量/名称。
-    if data == "list:home" or data.startswith(("list:page:", "sub:open:", "sub:back:", "sub:exit", "collect:home")):
+    if data == "list:home" or data.startswith(("list:page:", "sub:open:", "sub:back:", "sub:exit", "collect:home", "fmt:home")):
         clear_await(context.user_data)
     # ── 规则 / 更新 / 聚合（2026-11-27 切到 subs_admin）──
     if (data.startswith("rule:") or data.startswith("cnretest:")
@@ -4206,6 +4335,41 @@ async def _on_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         force = len(parts) > 3 and parts[3] == "force"
         await _cb_exit_probe(update, context, sub_id, force)
         return
+    if data.startswith("fmt:"):
+        parts = data.split(":")
+        if data == "fmt:home" or data == "fmt:all":
+            await __answer_cb(q, "打包中…" if data == "fmt:all" else "格式工厂")
+            text, kb = await format_factory_panel(user_id)
+            with suppress(Exception):
+                await q.edit_message_text(text, parse_mode=ParseMode.HTML,
+                                          reply_markup=kb, disable_web_page_preview=True)
+            if data == "fmt:all":
+                fname, body = await build_format_bundle(user_id)
+                if not body:
+                    await __answer_cb(q, "合集为空，先加节点", show_alert=True)
+                    return
+                with suppress(Exception):
+                    await context.bot.send_document(
+                        chat_id=user_id,
+                        document=io.BytesIO(body.encode("utf-8")),
+                        filename=fname,
+                        caption="📋 合集全部格式链接（贴进客户端即可导入）",
+                    )
+            return
+        if "platform" in parts:
+            platform = parts[parts.index("platform") + 1] if len(parts) > parts.index("platform") + 1 else ""
+            text, kb = format_platform_picker(
+                title="格式工厂 · 选择客户端", action="fmt", target_id="c",
+                platform=platform, back_action="fmt:home",
+            )
+            with suppress(Exception):
+                await q.edit_message_text(text, parse_mode=ParseMode.HTML,
+                                          reply_markup=kb, disable_web_page_preview=True)
+            return
+        client = parts[-1] if len(parts) > 1 else ""
+        await _send_collect_link(q, user_id, client,
+                                 back_label="⬅️ 返回格式工厂", back_callback="fmt:home")
+        return
     if data.startswith("collect:"):
         action = data.split(":", 2)[1]
         if action == "clear":
@@ -4350,6 +4514,10 @@ async def _on_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE) 
                         disable_web_page_preview=True,
                     )
                 return
+            await _send_collect_link(q, user_id, client,
+                                     back_label="⬅️ 返回合集", back_callback="collect:home")
+            return
+            # ── 以下为历史实现，已由 _send_collect_link() 取代 ──
             kind = normalize_format(client)
             nodes = await collect_nodes(user_id)
             if not nodes:
