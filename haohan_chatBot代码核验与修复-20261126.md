@@ -431,3 +431,11 @@ mihomo 校验整份 `config.yml` 时拒绝，`_probe_batch` 抛异常，`latency
 - 修法：`_MENU_CANON` 兼容层（新旧叫法 → 既有字面量）+ `handle_text` 入口归一，分派链不动；`♻️/🛡️/❓` 换 `📥/🚫/📖`（VS16 与杂项符号区在客户端宽度不稳）。
 - 门禁：`tests/test_menu_labels_live.py` 67 项（14 按钮真点 + 7 个历史叫法 + canon 目标必须在源码里）。原 `test_keyboard_layout` 的 `menu_texts_missing()` 是从 `MAIN_KB` 摊平出来的自证循环，抓不到这类缺失——这一点已写进测试注释。
 - 复测：52 个测试文件全绿；服务 active、`/health ok`、journal 0 ERROR；实机 `sendMessage(2596)+deleteMessage` 通过。
+
+### 9.8 追加：单节点合集的重复指针（`eec02cd`）
+
+- 症状：订阅列表里两行「单节点合集 [? GB] 未知」。
+- 根因：`collect://singlenodes` 只是指针（节点在 `temp_nodes`），旧备份恢复与新建各造一条（id 129 的 741 节点 / id 116 的 18 节点），`list_subs` 又把 collect 置顶，于是并排出现。
+- 修法：`db.delete_sub_hard` 物理删副本（首版漏 `commit`，被连接池 `_release` 的 rollback 吞掉——已补）；`collapse_collect_rows` 只留最小 id 并在 `ensure_collect_sub` 与启动时自愈；`render_list` 过滤 `collect://`，入口只留「🧩 节点合集」。
+- 数据：删前 `subs.db` 快照 + 741 节点 JSON 备份到 `/root/subs-bot-backups/`，未回灌面板。
+- 门禁：`tests/test_collect_singleton.py` 14 项；全套 53 个测试文件全绿。
