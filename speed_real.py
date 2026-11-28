@@ -326,16 +326,27 @@ async def latency_probe(
     size = max(1, int(batch or LAT_BATCH))
     count = max(1, int(samples or LAT_SAMPLES))
     results: list[ProbeResult] = []
+    def _failed(node: dict[str, Any], why: str) -> ProbeResult:
+        return ProbeResult(str(node.get("name") or "?"), str(node.get("type") or ""),
+                           str(node.get("server") or ""), int(node.get("port") or 0),
+                           False, None, why)
+
     for start in range(0, len(nodes), size):
         chunk = nodes[start:start + size]
         try:
             results.extend(await _probe_batch(chunk, timeout, count))
+            continue
         except Exception:  # noqa: BLE001
-            results.extend(
-                ProbeResult(n.get("name") or "?", n.get("type") or "", str(n.get("server") or ""),
-                            int(n.get("port") or 0), False, None, "内核不可用")
-                for n in chunk
-            )
+            if len(chunk) == 1:
+                results.append(_failed(chunk[0], "内核不可用"))
+                continue
+        # 2026-11-28：一个节点的配置不被内核接受（公告/流量条节点常见）会让整批
+        # 起不来。逐个重试，别把同批的好节点一起判死。
+        for node in chunk:
+            try:
+                results.extend(await _probe_batch([node], timeout, count))
+            except Exception:  # noqa: BLE001
+                results.append(_failed(node, "配置不被内核接受"))
     # 补上被 to_clash 过滤掉的节点（畸形/占位），避免报告丢节点
     seen = {r.node_name for r in results}
     for n in nodes:
