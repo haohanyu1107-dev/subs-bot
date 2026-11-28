@@ -450,4 +450,4 @@ mihomo 校验整份 `config.yml` 时拒绝，`_probe_batch` 抛异常，`latency
 
 ### 9.10 运维备忘：SSH 走跳板
 
-`192.236.222.232` 直连会超时，统一走 `lightsail-syd`：`ssh lightsail-syd true` 验跳板 → `ssh -J lightsail-syd root@192.236.222.232`；本机 `Host vps` 已配 ProxyJump + BatchMode。
+`192.236.222.232` 直连会超时，统一走 `lightsail-syd`：`ssh lightsail-syd true` 验跳板 → `ssh -J lightsail-syd root@192.236.222.232`；本机按 AGENTS.md 统一用 `vps-via-jump`（`Host vps` 走 ProxyCommand 亦可，但以 `vps-via-jump` 为准）。
