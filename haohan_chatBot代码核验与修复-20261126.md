@@ -459,3 +459,10 @@ mihomo 校验整份 `config.yml` 时拒绝，`_probe_batch` 抛异常，`latency
 - 生效范围：格式工厂面板固定 4×2；`format_picker`（订阅详情/聚合/合集共用）平台 2×2；`format_platform_picker` 客户端两列（安卓 9 行 → 5 行）。
 - 实测：面板 `[2,2,2,2]`（发到会话 `msg_id=2646`），安卓页 `[2,2,2,2,1]`。
 - 门禁：`tests/test_format_factory.py` 44 项（新增 `[8] 排版` 四项）；全套 54 个测试文件全绿、pyflakes 0。
+
+### 9.12 追加：格式列表回归「目录 + 按对象取链」（`46e4747`）
+
+- 用户 m01890「功能不对按照另一个bot进行完善」。对照 `/opt/substore-bot/bot.mjs` 的 `formatsText()` 与 `linkfmt`：全局入口只做目录，取链挂在具体对象上。旧实现把全局入口直接绑到「合集」，属于对象错位。
+- 改法：`formats_catalog()` 取代 `format_factory_panel()`（目录正文零链接，键盘仅 `[📋 合集全格式（txt）][🏠 主菜单]`）；订阅详情页新增「🧩 格式」（`sub:fmt:<id>`，复用既有 `sub:pick:` 二级菜单）；`fmt:home` 落到目录，`fmt:c:*` 保留可用但不再从全局入口进入。
+- 详情页键盘变 7 行（6 行两列 + 末行整宽「⬅️ 返回列表」），避免「返回」与「🗑 删除订阅」同排误触。
+- 门禁：新增 `tests/test_format_catalog.py` 26 项（目录结构/键盘/接线/对象归属/排版），其中「订阅短链必须命中 `/sub/<token>/` 且不含 `/collect/`、`/agg/`」把对象归属变成断言。全套 54 个测试文件全绿、pyflakes 0。
