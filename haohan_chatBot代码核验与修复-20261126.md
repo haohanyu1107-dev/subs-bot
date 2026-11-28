@@ -451,3 +451,11 @@ mihomo 校验整份 `config.yml` 时拒绝，`_probe_batch` 抛异常，`latency
 ### 9.10 运维备忘：SSH 走跳板
 
 `192.236.222.232` 直连会超时，统一走 `lightsail-syd`：`ssh lightsail-syd true` 验跳板 → `ssh -J lightsail-syd root@192.236.222.232`；本机按 AGENTS.md 统一用 `vps-via-jump`（`Host vps` 走 ProxyCommand 亦可，但以 `vps-via-jump` 为准）。
+
+### 9.11 追加：格式面板按钮改两列网格（`8ed2c4f`）
+
+- 用户 14:05 截图：`✨ 智能适配`、`🧩 通用格式`、`📋 全部格式（txt）` 各占整行，面板行宽 `1/2/2/1/1/2`，看着错位。
+- 参考 `@haohan_subbot`（`/opt/substore-bot`）`formatPlatformKeyboard()` 的排法，定成硬约束：`_two_col_with_back()` 奇数个时把「返回」补进末格，绝不出现半行。
+- 生效范围：格式工厂面板固定 4×2；`format_picker`（订阅详情/聚合/合集共用）平台 2×2；`format_platform_picker` 客户端两列（安卓 9 行 → 5 行）。
+- 实测：面板 `[2,2,2,2]`（发到会话 `msg_id=2646`），安卓页 `[2,2,2,2,1]`。
+- 门禁：`tests/test_format_factory.py` 44 项（新增 `[8] 排版` 四项）；全套 54 个测试文件全绿、pyflakes 0。
