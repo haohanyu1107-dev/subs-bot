@@ -18,6 +18,19 @@ from telegram.ext import (
     CommandHandler,
 )
 
+async def __answer_cb(query, *args, **kwargs):
+    """统一应答 CallbackQuery：QUERY_ID_INVALID / 超时都算正常现象。
+
+    点了按钮十几秒后才轮到应答（面板渲染、探测、解析订阅），Telegram 早已作废这个
+    query id —— 这不是故障，但异常会冒到 on_error，用户看到红色「操作失败」+ 错误码。
+    这里吞掉：聊天里的编辑/发送结果不受任何影响。
+    """
+    try:
+        return await query.answer(*args, **kwargs)
+    except Exception:  # noqa: BLE001
+        return None
+
+
 # P2 修复：bot.py 以 `python bot.py` 运行时本模块名是 `__main__`，普通
 # `import bot as B` 会把 bot.py 当成 `bot` 模块**再执行一遍**（第二份 Store、
 # 第二份 APPROVED_IDS 内存镜像，审批后新用户仍被旧镜像挡住）。这里优先绑定
@@ -159,7 +172,7 @@ async def cb_sort(update: Update, context) -> None:
     # group=-1 的 handler 先于 bot.py 的 deny 执行，这里必须自己拦一次。
     if await B.deny(update):
         return
-    await q.answer()
+    await __answer_cb(q)
     mode = q.data.split(":", 1)[1]
     # 2026-11-27：原来用 effective_chat.id，群里点按钮会把排序写进群主配置。
     context._user_id = update.effective_user.id
@@ -206,7 +219,7 @@ async def cb_share(update: Update, context) -> None:
     q = update.callback_query
     if await B.deny(update):
         return
-    await q.answer()
+    await __answer_cb(q)
     _, kind, sub_id = q.data.split(":", 2)
     user_id = update.effective_user.id
     sub = await B.store.get_sub(user_id, int(sub_id))
@@ -328,7 +341,7 @@ async def cb_del(update: Update, context) -> None:
     q = update.callback_query
     if await B.deny(update):
         return
-    await q.answer()
+    await __answer_cb(q)
     _, act, sub_id = q.data.split(":", 2)
     if act == "no":
         await q.edit_message_text("已取消。")

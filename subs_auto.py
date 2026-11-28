@@ -16,6 +16,19 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.constants import ParseMode
 from telegram.ext import ContextTypes
 
+async def __answer_cb(query, *args, **kwargs):
+    """统一应答 CallbackQuery：QUERY_ID_INVALID / 超时都算正常现象。
+
+    点了按钮十几秒后才轮到应答（面板渲染、探测、解析订阅），Telegram 早已作废这个
+    query id —— 这不是故障，但异常会冒到 on_error，用户看到红色「操作失败」+ 错误码。
+    这里吞掉：聊天里的编辑/发送结果不受任何影响。
+    """
+    try:
+        return await query.answer(*args, **kwargs)
+    except Exception:  # noqa: BLE001
+        return None
+
+
 # bot 顶层依赖（启动自检用）。
 REQUIRES_BOT = (
     "store",
@@ -45,43 +58,43 @@ async def handle(data: str, q, context, user_id: int, allowed) -> bool:
     store = _store()
     if data == "auto:openpanel":
         if not allowed(user_id):
-            await q.answer("没有使用权限", show_alert=True)
+            await __answer_cb(q, "没有使用权限", show_alert=True)
             return
-        await q.answer()
+        await __answer_cb(q)
         with suppress(Exception):
             await cmd_auto_from_callback(q, context, user_id)
         return
     if data.startswith("auto:toggle:"):
         if not allowed(user_id):
-            await q.answer("没有使用权限", show_alert=True)
+            await __answer_cb(q, "没有使用权限", show_alert=True)
             return
         sub_id = int(data.rsplit(":", 1)[-1])
         sub = await store.get_sub(user_id, sub_id)
         if not sub:
-            await q.answer("订阅不存在", show_alert=True)
+            await __answer_cb(q, "订阅不存在", show_alert=True)
             return
         current = await store.get_subscription_refresh(user_id, sub_id)
         enabled = bool(current and current.get("enabled"))
         interval = int(current.get("interval_minutes") or 60) if current else 60
         await store.set_subscription_refresh(user_id, sub_id, not enabled, interval, True)
-        await q.answer("已开启自动刷新" if not enabled else "已关闭自动刷新")
+        await __answer_cb(q, "已开启自动刷新" if not enabled else "已关闭自动刷新")
         with suppress(Exception):
             await cmd_auto_from_callback(q, context, user_id)
         return
     if data.startswith("auto:panel:"):
         if not allowed(user_id):
-            await q.answer("没有使用权限", show_alert=True)
+            await __answer_cb(q, "没有使用权限", show_alert=True)
             return
         interval = int(data.rsplit(":", 1)[-1])
         if interval < 15 or interval > 10080:
-            await q.answer("间隔超出范围", show_alert=True)
+            await __answer_cb(q, "间隔超出范围", show_alert=True)
             return
         subs = await store.list_subs(user_id, with_nodes=False)
         for sub in subs:
             current = await store.get_subscription_refresh(user_id, int(sub["id"]))
             if current and current.get("enabled"):
                 await store.set_subscription_refresh(user_id, int(sub["id"]), True, interval, True)
-        await q.answer(f"已把已开启的订阅间隔改为 {interval} 分钟")
+        await __answer_cb(q, f"已把已开启的订阅间隔改为 {interval} 分钟")
         with suppress(Exception):
             await cmd_auto_from_callback(q, context, user_id)
         return

@@ -166,6 +166,19 @@ from subs_list import (  # noqa: F401
     pretty_host_name, looks_like_host_name,
 )
 
+async def __answer_cb(query, *args, **kwargs):
+    """统一应答 CallbackQuery：QUERY_ID_INVALID / 超时都算正常现象。
+
+    点了按钮十几秒后才轮到应答（面板渲染、探测、解析订阅），Telegram 早已作废这个
+    query id —— 这不是故障，但异常会冒到 on_error，用户看到红色「操作失败」+ 错误码。
+    这里吞掉：聊天里的编辑/发送结果不受任何影响。
+    """
+    try:
+        return await query.answer(*args, **kwargs)
+    except Exception:  # noqa: BLE001
+        return None
+
+
 # [2026-11-27 P0#3] update_sub 是所有订阅字段写路径（rename/setflow/setexp/url 等）
 # 的唯一入口。原实现在这些路径上不失效 HTTP 缓存，用户改完名字/流量后客户端
 # 拉到的还是 sub_meta_headers 里的旧 title/expire。包一层统一失效。
@@ -458,7 +471,7 @@ async def deny(update: Update) -> bool:
         except Exception:  # noqa: BLE001
             pass
         with suppress(Exception):
-            await update.callback_query.answer("此 Bot 需要授权使用", show_alert=True)
+            await __answer_cb(update.callback_query, "此 Bot 需要授权使用", show_alert=True)
         return True
     if update.effective_message:
         await update.effective_message.reply_html(text, reply_markup=kb, disable_web_page_preview=True)
@@ -2049,7 +2062,7 @@ async def _cb_exit_probe(update: Update, context: ContextTypes.DEFAULT_TYPE,
     else:
         sub = await store.get_sub(user_id, sub_id)
         if not sub:
-            await q.answer("订阅不存在", show_alert=True)
+            await __answer_cb(q, "订阅不存在", show_alert=True)
             return
         sub_name = str(sub["name"])
         nodes = await nodes_for_probe(user_id, sub)
@@ -2057,12 +2070,12 @@ async def _cb_exit_probe(update: Update, context: ContextTypes.DEFAULT_TYPE,
     if not force:
         hit = _EXIT_CACHE.get(sub_id)
         if hit and time.time() - hit["at"] < _EXIT_CACHE_TTL:
-            await q.answer(f"使用 {time.strftime('%H:%M', time.localtime(hit['at']))} 的探测结果")
+            await __answer_cb(q, f"使用 {time.strftime('%H:%M', time.localtime(hit['at']))} 的探测结果")
             await _exit_run_and_send(q.edit_message_text, sub_id, hit["sub_name"],
                                      [], back, cached=hit,
                                      bot=context.bot, chat_id=user_id)
             return
-    await q.answer("探测中…")
+    await __answer_cb(q, "探测中…")
     await _exit_run_and_send(q.edit_message_text, sub_id, sub_name, nodes, back,
                              bot=context.bot, chat_id=user_id)
 # ────────── 失效节点清单（节点级体检，2026-11-25）──────────
@@ -3670,7 +3683,7 @@ async def handle_auth_callback(
     # ── 申请人自助（任何人）────────────────────────────────────────
     if act in ("req", "st"):
         if allowed(user_id):
-            await q.answer("你已经有使用权限了", show_alert=True)
+            await __answer_cb(q, "你已经有使用权限了", show_alert=True)
             return
         fresh = False
         if act == "req":
@@ -3680,7 +3693,7 @@ async def handle_auth_callback(
             except Exception as exc:  # noqa: BLE001
                 log.warning("登记申请失败: %s", exc)
         rec = await store.auth_get(user_id)
-        await q.answer("申请已提交，请等待管理员处理" if fresh else ("申请已在队列中" if act == "req" else "状态已刷新"))
+        await __answer_cb(q, "申请已提交，请等待管理员处理" if fresh else ("申请已在队列中" if act == "req" else "状态已刷新"))
         with suppress(Exception):
             await q.edit_message_text(
                 AE.gate_text(user_id, rec), parse_mode=ParseMode.HTML,
@@ -3692,20 +3705,20 @@ async def handle_auth_callback(
         return
     # ── 以下仅管理员 ───────────────────────────────────────────────
     if not is_admin(user_id):
-        await q.answer("仅管理员可操作", show_alert=True)
+        await __answer_cb(q, "仅管理员可操作", show_alert=True)
         return
     if act in ("ok", "no") and target:
         rec = await store.auth_decide(target, act == "ok", user_id)
         if not rec:
-            await q.answer("该申请已处理过了", show_alert=True)
+            await __answer_cb(q, "该申请已处理过了", show_alert=True)
             return
         await reload_approved()
         if act == "ok":
             await _auth_notify_user(context, target, AE.approved_notice())
-            await q.answer("已批准")
+            await __answer_cb(q, "已批准")
         else:
             await _auth_notify_user(context, target, AE.rejected_notice())
-            await q.answer("已拒绝")
+            await __answer_cb(q, "已拒绝")
         pending = await store.auth_list("pending")
         approved = await store.auth_list("approved")
         with suppress(Exception):
@@ -3717,11 +3730,11 @@ async def handle_auth_callback(
     if act == "rev" and target:
         ok = await store.auth_revoke(target)
         if not ok:
-            await q.answer("该用户不在授权列表", show_alert=True)
+            await __answer_cb(q, "该用户不在授权列表", show_alert=True)
             return
         await reload_approved()
         await _auth_notify_user(context, target, AE.revoked_notice())
-        await q.answer("已收回授权")
+        await __answer_cb(q, "已收回授权")
         pending = await store.auth_list("pending")
         approved = await store.auth_list("approved")
         with suppress(Exception):
@@ -3731,10 +3744,10 @@ async def handle_auth_callback(
             )
         return
     if act == "re":
-        await q.answer("已刷新")
+        await __answer_cb(q, "已刷新")
         await _auth_send_panel(context, q.message.chat_id if q.message else user_id)
         return
-    await q.answer("未知操作", show_alert=True)
+    await __answer_cb(q, "未知操作", show_alert=True)
 def update_user_of(q):
     """回调里拿申请人资料（tg 的 CallbackQuery.from_user）。"""
     return getattr(q, "from_user", None)
@@ -3802,7 +3815,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         q = update.callback_query
         if q is not None:
             with suppress(Exception):
-                await q.answer("链接参数无效，请重新打开列表再试", show_alert=True)
+                await __answer_cb(q, "链接参数无效，请重新打开列表再试", show_alert=True)
         return
 async def _on_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     q = update.callback_query
@@ -3846,7 +3859,7 @@ async def _on_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     # 管理员白名单拦截（其余管理指令如删除、刷新、导出必须经过授权）
     if await deny(update):
         return
-    await q.answer()
+    await __answer_cb(q)
     if data == "noop":
         return
     if data == "list:home":
@@ -3884,19 +3897,19 @@ async def _on_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             raw = await store.get_feature_setting(user_id, _deadnodes_key(user_id), "")
             if not raw:
                 with suppress(Exception):
-                    await q.answer("清单已过期，请重新体检", show_alert=True)
+                    await __answer_cb(q, "清单已过期，请重新体检", show_alert=True)
                 return
             try:
                 rec = json.loads(raw)
             except json.JSONDecodeError:
                 with suppress(Exception):
-                    await q.answer("清单已损坏，请重新体检", show_alert=True)
+                    await __answer_cb(q, "清单已损坏，请重新体检", show_alert=True)
                 return
             if kind == "export":
                 body = _deadnodes_export_text(rec)
                 doc = InputFile(body.encode("utf-8"), filename="dead_nodes.txt")
                 with suppress(Exception):
-                    await q.answer("正在发送…")
+                    await __answer_cb(q, "正在发送…")
                 await context.bot.send_document(chat_id=user_id, document=doc)
                 return
             try:
@@ -3905,7 +3918,7 @@ async def _on_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE) 
                 page = 0
             text, page, pages = _deadnodes_render(rec, page)
             with suppress(Exception):
-                await q.answer()
+                await __answer_cb(q)
                 await q.edit_message_text(text, parse_mode=ParseMode.HTML,
                                           reply_markup=_deadnodes_kb(page, pages),
                                           disable_web_page_preview=True)
@@ -3913,21 +3926,21 @@ async def _on_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         if kind == "rescan":
             subs = await store.list_subs(user_id, with_nodes=True)
             with suppress(Exception):
-                await q.answer("重新体检中…")
+                await __answer_cb(q, "重新体检中…")
             await deadnodes_run(user_id, q.message, subs)
             return
         with suppress(Exception):
-            await q.answer()
+            await __answer_cb(q)
         return
     if data.startswith("sub:ping:"):
         sub_id = int(data.split(":")[-1])
         sub = await store.get_sub(user_id, sub_id)
         if not sub:
-            await q.answer("订阅不存在", show_alert=True)
+            await __answer_cb(q, "订阅不存在", show_alert=True)
             return
         nodes = await nodes_for_probe(user_id, sub)
         if not nodes:
-            await q.answer("没有可测试节点", show_alert=True)
+            await __answer_cb(q, "没有可测试节点", show_alert=True)
             return
         await q.edit_message_text("📶 正在测试节点延迟，请稍候…")
         try:
@@ -3950,7 +3963,7 @@ async def _on_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         sub_id = int(data.split(":")[-1])
         sub = await store.get_sub(user_id, sub_id)
         if not sub:
-            await q.answer("订阅不存在", show_alert=True)
+            await __answer_cb(q, "订阅不存在", show_alert=True)
             return
         refresh = await store.get_subscription_refresh(user_id, sub_id)
         enabled = bool(refresh and refresh.get("enabled"))
@@ -3962,7 +3975,7 @@ async def _on_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             interval,
             True,
         )
-        await q.answer("已开启自动刷新" if not enabled else "已关闭自动刷新")
+        await __answer_cb(q, "已开启自动刷新" if not enabled else "已关闭自动刷新")
         with suppress(Exception):
             await q.edit_message_text(
                 f"🔄 <b>{html.escape(str(sub['name']))}</b>\n"
@@ -3980,7 +3993,7 @@ async def _on_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         page = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
         sub = await store.get_sub(user_id, sub_id)
         if not sub:
-            await q.answer("订阅不存在", show_alert=True)
+            await __answer_cb(q, "订阅不存在", show_alert=True)
             return
         if context.user_data is None:
             context.user_data = {}
@@ -3999,7 +4012,7 @@ async def _on_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE) 
                 ]]),
                 disable_web_page_preview=True,
             )
-        await q.answer()
+        await __answer_cb(q)
         return
     if data.startswith("sub:tokenask:"):
         # 按钮格式是 sub:tokenask:{sub_id}:{page}，尾域是页码不是 id；
@@ -4008,7 +4021,7 @@ async def _on_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         sub_id = int(_tap[2])
         sub = await store.get_sub(user_id, sub_id)
         if not sub:
-            await q.answer("订阅不存在", show_alert=True)
+            await __answer_cb(q, "订阅不存在", show_alert=True)
             return
         with suppress(Exception):
             await q.edit_message_text(
@@ -4035,10 +4048,10 @@ async def _on_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         sub_id = int(data.split(":")[-1])
         sub = await store.get_sub(user_id, sub_id)
         if not sub:
-            await q.answer("订阅不存在", show_alert=True)
+            await __answer_cb(q, "订阅不存在", show_alert=True)
             return
         await reset_subscription_token(q.message, user_id, sub)
-        await q.answer("令牌已重置")
+        await __answer_cb(q, "令牌已重置")
         return
     if data == "list:updateall":
         subs = await store.list_subs(user_id)
@@ -4065,18 +4078,18 @@ async def _on_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         # 2026-11-27 P0-3：补归属校验（内联键盘可被转发，缓存键只有 sub_id）。
         if sid > 0:
             if not await store.get_sub(user_id, sid):
-                await q.answer("找不到这条订阅", show_alert=True)
+                await __answer_cb(q, "找不到这条订阅", show_alert=True)
                 return
         else:
             _subs = await store.list_subs(user_id)
             if not any(str(x.get("url") or "").startswith("collect://") for x in _subs):
-                await q.answer("找不到合集", show_alert=True)
+                await __answer_cb(q, "找不到合集", show_alert=True)
                 return
         hit = _EXIT_CACHE.get(sid)
         if not hit:
-            await q.answer("探测结果已过期，请重新探测", show_alert=True)
+            await __answer_cb(q, "探测结果已过期，请重新探测", show_alert=True)
             return
-        await q.answer("文本表格…")
+        await __answer_cb(q, "文本表格…")
         back = "collect:home" if sid == 0 else "sub:open:%d:0" % sid
         msgs = EP.exit_table_messages(hit["sub_name"], hit["data"], {"cachedAt": hit["at"]})
         for msg in msgs:
@@ -4110,7 +4123,7 @@ async def _on_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         if action == "list":
             nodes = await collect_nodes(user_id)
             if not nodes:
-                await q.answer("合集为空", show_alert=True)
+                await __answer_cb(q, "合集为空", show_alert=True)
                 return
             page_size = 30
             lines = [f"🧩 <b>{COLLECT_NAME}</b> — {len(nodes)} 个节点\n"]
@@ -4136,9 +4149,9 @@ async def _on_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         if action == "probe":
             nodes = await collect_nodes(user_id)
             if not nodes:
-                await q.answer("合集为空", show_alert=True)
+                await __answer_cb(q, "合集为空", show_alert=True)
                 return
-            await q.answer("开始延迟测试…")
+            await __answer_cb(q, "开始延迟测试…")
             await q.edit_message_text(f"📶 正在测试合集 {len(nodes)} 个节点，请稍候…")
             sub = {"id": 0, "url": COLLECT_URL}
             try:
@@ -4160,13 +4173,13 @@ async def _on_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         if action == "clean":
             removed = await clean_collect_dead(user_id)
             if removed < 0:
-                await q.answer("延迟测试结果已过期，请重新测一次", show_alert=True)
+                await __answer_cb(q, "延迟测试结果已过期，请重新测一次", show_alert=True)
                 return
             if removed == 0:
-                await q.answer("没有匹配到可清理的死节点", show_alert=True)
+                await __answer_cb(q, "没有匹配到可清理的死节点", show_alert=True)
                 return
             remaining = await collect_nodes(user_id)
-            await q.answer(f"已清理 {removed} 个死节点")
+            await __answer_cb(q, f"已清理 {removed} 个死节点")
             with suppress(Exception):
                 await q.edit_message_text(
                     f"🧹 <b>已清理 {removed} 个死节点</b>\n"
@@ -4179,7 +4192,7 @@ async def _on_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE) 
                 )
             return
         if action == "dedup":
-            await q.answer("去重中…")
+            await __answer_cb(q, "去重中…")
             removed = await dedupe_collect(user_id)
             remaining = await collect_nodes(user_id)
             if removed == 0:
@@ -4244,12 +4257,12 @@ async def _on_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             kind = normalize_format(client)
             nodes = await collect_nodes(user_id)
             if not nodes:
-                await q.answer("合集为空", show_alert=True)
+                await __answer_cb(q, "合集为空", show_alert=True)
                 return
             size = len(render_nodes(nodes, kind)) if client != "smart" else 1
             title = format_label(client)
             if not size:
-                await q.answer(f"{title} 无可用节点", show_alert=True)
+                await __answer_cb(q, f"{title} 无可用节点", show_alert=True)
                 return
             # 合集取链：与其它入口一致，直接生成可复制的短链。
             # 之前这里给的是 /collect/<uid>/<kind> 明文长链，用户复制后
@@ -4320,7 +4333,7 @@ async def _on_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             return
         nodes = await collect_nodes(user_id) if is_collect_sub(sub) else nodes_of(sub)
         if not nodes:
-            await q.answer("该订阅当前未解析到节点", show_alert=True)
+            await __answer_cb(q, "该订阅当前未解析到节点", show_alert=True)
             return
         node_page_size = 10
         total_pages = max(1, (len(nodes) + node_page_size - 1) // node_page_size)
@@ -4467,7 +4480,7 @@ async def _on_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             await q.edit_message_text("订阅不存在")
             return
         if is_collect_sub(sub):
-            await q.answer("合集无需刷新（节点直接存本地）", show_alert=True)
+            await __answer_cb(q, "合集无需刷新（节点直接存本地）", show_alert=True)
             return
         # 2026-11-25：refresh_sub 真去抓源站，最长 25s。先应答，
         # 否则 Telegram 会一直转圈，用户以为按钮没生效。
@@ -6025,7 +6038,7 @@ async def _answer_quiet(q, *args, **kwargs) -> None:
     """answerCallbackQuery 只允许应答一次。刷新最长 25s，前面已经应答过「正在刷新」，
     末尾的结果提示会得到 BadRequest: QUERY_ID_INVALID，这里吞掉不影响主流程。"""
     try:
-        await q.answer(*args, **kwargs)
+        await __answer_cb(q, *args, **kwargs)
     except Exception:  # noqa: BLE001
         pass
 

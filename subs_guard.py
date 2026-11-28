@@ -15,6 +15,19 @@ from telegram.ext import ContextTypes
 
 import guard_ext as guardx
 
+async def __answer_cb(query, *args, **kwargs):
+    """统一应答 CallbackQuery：QUERY_ID_INVALID / 超时都算正常现象。
+
+    点了按钮十几秒后才轮到应答（面板渲染、探测、解析订阅），Telegram 早已作废这个
+    query id —— 这不是故障，但异常会冒到 on_error，用户看到红色「操作失败」+ 错误码。
+    这里吞掉：聊天里的编辑/发送结果不受任何影响。
+    """
+    try:
+        return await query.answer(*args, **kwargs)
+    except Exception:  # noqa: BLE001
+        return None
+
+
 # bot 顶层依赖（启动自检用）。
 REQUIRES_BOT = (
     "store",
@@ -40,7 +53,7 @@ async def handle(data: str, q, context: ContextTypes.DEFAULT_TYPE,
     if not (data.startswith("guard:") or data.startswith("recycle:restore:")):
         return False
     if not allowed(user_id):
-        await q.answer("没有使用权限", show_alert=True)
+        await __answer_cb(q, "没有使用权限", show_alert=True)
         return True
     store = _store()
     if data.startswith("guard:"):
@@ -53,10 +66,10 @@ async def handle(data: str, q, context: ContextTypes.DEFAULT_TYPE,
                 await guardx.set_mode(user_id, guardx.UA_KEY, not ua_on)
             elif which == "ip":
                 await guardx.set_mode(user_id, guardx.IP_KEY, not ip_on)
-            await q.answer("已切换")
+            await __answer_cb(q, "已切换")
         elif act == "resetip":
             await guardx.reset_ip(user_id)
-            await q.answer("已解绑，下次访问重新绑定")
+            await __answer_cb(q, "已解绑，下次访问重新绑定")
         if act == "log":
             text, kb = await guardx.log_panel(user_id)
         else:

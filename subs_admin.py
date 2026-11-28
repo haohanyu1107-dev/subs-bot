@@ -29,6 +29,19 @@ from subs_format import format_key, normalize_format
 from subs_list import aggregate_picker, aggregate_platform_picker
 from subs_short import short_result_markup, short_result_text
 
+async def __answer_cb(query, *args, **kwargs):
+    """统一应答 CallbackQuery：QUERY_ID_INVALID / 超时都算正常现象。
+
+    点了按钮十几秒后才轮到应答（面板渲染、探测、解析订阅），Telegram 早已作废这个
+    query id —— 这不是故障，但异常会冒到 on_error，用户看到红色「操作失败」+ 错误码。
+    这里吞掉：聊天里的编辑/发送结果不受任何影响。
+    """
+    try:
+        return await query.answer(*args, **kwargs)
+    except Exception:  # noqa: BLE001
+        return None
+
+
 # bot 顶层依赖（启动自检：缺符号直接启动失败，而不是等用户点到）。
 REQUIRES_BOT = (
     "agg_url",
@@ -82,7 +95,7 @@ async def handle(data: str, q, context: ContextTypes.DEFAULT_TYPE,
             or data.startswith("agg:")):
         return False
     if not allowed(user_id):
-        await q.answer("没有使用权限", show_alert=True)
+        await __answer_cb(q, "没有使用权限", show_alert=True)
         return True
     store = _store()
     _b = _fmt()
@@ -101,7 +114,7 @@ async def handle(data: str, q, context: ContextTypes.DEFAULT_TYPE,
             or data.startswith("deadnodes:") or data.startswith("agg:")):
         return False
     if not allowed(user_id):
-        await q.answer("没有使用权限", show_alert=True)
+        await __answer_cb(q, "没有使用权限", show_alert=True)
         return True
     if data.startswith("rule:open:"):
         sub_id = int(data.split(":")[-1])
@@ -118,7 +131,7 @@ async def handle(data: str, q, context: ContextTypes.DEFAULT_TYPE,
         sub_id = int(data.split(":")[-1])
         sub = await store.get_sub(user_id, sub_id)
         if not sub:
-            await q.answer("订阅不存在", show_alert=True)
+            await __answer_cb(q, "订阅不存在", show_alert=True)
             return
         nodes = await nodes_with_rules(user_id, sub)
         names = [str(node.get("name") or "未命名") for node in nodes[:30]]
@@ -160,7 +173,7 @@ async def handle(data: str, q, context: ContextTypes.DEFAULT_TYPE,
     if data.startswith("cnretest:"):
         # 2026-10-30 按需求关闭：历史消息里残留的「中国侧复测」按钮也不再触发复测
         sub_id = int(data.split(":")[-1])
-        await q.answer("该入口已关闭")
+        await __answer_cb(q, "该入口已关闭")
         _cn_off = "🚫 <b>中国侧复测入口已关闭</b>" + chr(10) + "<i>直接看「📶 延迟测试」的国内实测结果即可。</i>"
         with suppress(Exception):
             await q.edit_message_text(
@@ -198,7 +211,7 @@ async def handle(data: str, q, context: ContextTypes.DEFAULT_TYPE,
     if data == "upd:deadnodes":
         subs = await store.list_subs(user_id, with_nodes=True)
         with suppress(Exception):
-            await q.answer()
+            await __answer_cb(q)
         await deadnodes_run(user_id, q.message, subs)
         return
     if data == "upd:keepfailed":
@@ -258,7 +271,7 @@ async def handle(data: str, q, context: ContextTypes.DEFAULT_TYPE,
         client = format_key(data.split(":", 2)[-1])
         nodes = await mapped_nodes_for_user(user_id)
         if not nodes:
-            await q.answer("暂无可导出的节点", show_alert=True)
+            await __answer_cb(q, "暂无可导出的节点", show_alert=True)
             return
         kind = normalize_format(client)
         label = _bot_attr("format_label")(client)
@@ -271,7 +284,7 @@ async def handle(data: str, q, context: ContextTypes.DEFAULT_TYPE,
                 log.warning("aggregate format precheck failed (%s): %s", kind, exc)
                 size = 0
             if not size:
-                await q.answer(f"{label} 无可用节点", show_alert=True)
+                await __answer_cb(q, f"{label} 无可用节点", show_alert=True)
                 return
         code = await store.create_short(user_id, target)
         short = f"{PUBLIC_BASE_URL}/s/{code}"

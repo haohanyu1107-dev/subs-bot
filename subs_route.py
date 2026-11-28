@@ -16,6 +16,19 @@ from telegram.ext import ContextTypes
 import adblock_ext as AB
 import routing_ext as RT
 
+async def __answer_cb(query, *args, **kwargs):
+    """统一应答 CallbackQuery：QUERY_ID_INVALID / 超时都算正常现象。
+
+    点了按钮十几秒后才轮到应答（面板渲染、探测、解析订阅），Telegram 早已作废这个
+    query id —— 这不是故障，但异常会冒到 on_error，用户看到红色「操作失败」+ 错误码。
+    这里吞掉：聊天里的编辑/发送结果不受任何影响。
+    """
+    try:
+        return await query.answer(*args, **kwargs)
+    except Exception:  # noqa: BLE001
+        return None
+
+
 # bot 顶层依赖（启动自检用）。
 REQUIRES_BOT = (
     "invalidate_sub_cache",
@@ -70,7 +83,7 @@ async def handle(data: str, q, context: ContextTypes.DEFAULT_TYPE,
             or data.startswith("route:toggle:")):
         return False
     if not allowed(user_id):
-        await q.answer("没有使用权限", show_alert=True)
+        await __answer_cb(q, "没有使用权限", show_alert=True)
         return True
     store = _store()
     # 三个分支各自 return，外层无需再判定
@@ -97,7 +110,7 @@ async def handle(data: str, q, context: ContextTypes.DEFAULT_TYPE,
             await q.message.reply_html(
                 AB.ad_panel_text(mode), reply_markup=kb, disable_web_page_preview=True
             )
-        await q.answer("已" + ("开启" if mode != "off" else "关闭") + "去广告")
+        await __answer_cb(q, "已" + ("开启" if mode != "off" else "关闭") + "去广告")
         return
     if data.startswith("anytls:toggle:"):
         parts = data.split(":")
@@ -119,7 +132,7 @@ async def handle(data: str, q, context: ContextTypes.DEFAULT_TYPE,
             await q.message.reply_html(
                 anytls_panel_text(mode), reply_markup=kb, disable_web_page_preview=True
             )
-        await q.answer("已" + ("隐藏 anytls" if mode == "hide" else "保留 anytls"))
+        await __answer_cb(q, "已" + ("隐藏 anytls" if mode == "hide" else "保留 anytls"))
         return
     if data.startswith("route:toggle:"):
         parts = data.split(":")
@@ -141,6 +154,6 @@ async def handle(data: str, q, context: ContextTypes.DEFAULT_TYPE,
             await q.message.reply_html(
                 RT.route_panel_text(mode), reply_markup=kb, disable_web_page_preview=True
             )
-        await q.answer("已" + ("开启" if mode == "on" else "关闭") + "分流规则")
+        await __answer_cb(q, "已" + ("开启" if mode == "on" else "关闭") + "分流规则")
         return
     return False
