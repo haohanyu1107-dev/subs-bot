@@ -2234,14 +2234,12 @@ def _deadnodes_render(rec: dict[str, Any], page: int = 0) -> tuple[str, int, int
 def _deadnodes_kb(page: int, pages: int, has_data: bool = True) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
     if has_data and pages > 1:
-        nav = []
-        if page > 0:
-            nav.append(InlineKeyboardButton("◀️ 上一页", callback_data=f"deadnodes:page:{page - 1}"))
-        nav.append(InlineKeyboardButton(f"{page + 1}/{pages}", callback_data="noop"))
-        if page < pages - 1:
-            nav.append(InlineKeyboardButton("下一页 ▶️", callback_data=f"deadnodes:page:{page + 1}"))
-        if nav:
-            rows.append(nav)
+        # 2026-11-28：翻页行固定两格（与 list_keyboard 一致）。原来中间塞「n/N」
+        # 变成 3 个按钮，夹在 2 列动作区里视觉错位；页码在正文末尾已有。
+        rows.append([
+            InlineKeyboardButton("◀️ 上一页", callback_data=f"deadnodes:page:{max(0, page - 1)}"),
+            InlineKeyboardButton("下一页 ▶️", callback_data=f"deadnodes:page:{min(pages - 1, page + 1)}"),
+        ])
     if has_data:
         rows.append([
             InlineKeyboardButton("📄 导出 TXT", callback_data="deadnodes:export"),
