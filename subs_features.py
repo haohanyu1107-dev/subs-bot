@@ -54,6 +54,35 @@ class ProbeResult:
     error: str = ""
 
 
+def _disp_width(text: str) -> int:
+    """显示宽度：有 kbd.disp_width 就用它（CJK/emoji 记 2），否则退化为字符数。"""
+    try:
+        from kbd import disp_width
+    except Exception:  # noqa: BLE001 - 单文件运行/无 kbd 时退化
+        return len(text)
+    return disp_width(text)
+
+
+def short_error(text: str, cells: int = 26) -> str:
+    """把探测错误压成一行（按显示宽度截断，CJK/emoji 记 2 格）。
+
+    - 去掉 `curl: (52) ` 这类前缀，只留人话；
+    - 超宽时在预算内截断并补 `…`，绝不切出 `curl: (5` 这种半句。
+    """
+    raw = " ".join(str(text or "").split())
+    raw = re.sub(r"curl: \(\d+\)\s*", "", raw).strip() or raw
+    if _disp_width(raw) <= cells:
+        return raw
+    out, used = "", 0
+    for ch in raw:
+        w = _disp_width(ch)
+        if used + w > cells - 1:
+            break
+        out += ch
+        used += w
+    return out.rstrip(" ·:：,，") + "…"
+
+
 def fmt_latency(ms: float | None) -> str:
     """延迟人话：1 秒以内用整数毫秒，超过就换秒——死节点偶尔会报到十几秒。"""
     if ms is None:
@@ -355,7 +384,7 @@ def _format_real_report(results: list[ProbeResult], ok: list[ProbeResult], faile
         lines.append(
             f"🔴   失败 · {html.escape(result.node_type[:10])} · "
             f"{html.escape(result.node_name[:18])} "
-            f"({html.escape(result.error[:16])})"
+            f"({html.escape(short_error(result.error, 26))})"
         )
     values = sorted(float(r.latency_ms) for r in ranked if r.latency_ms)
     if values:
@@ -410,7 +439,7 @@ def format_probe_report(results: list[ProbeResult], mode: str = "tcp") -> str:
         lines.append(
             f"🔴    失败 · {html.escape(result.node_type[:10])} · "
             f"{html.escape(result.node_name[:18])} "
-            f"({html.escape(result.error[:12])})"
+            f"({html.escape(short_error(result.error, 18))})"
         )
     omitted = len(results) - len(display_ok) - len(display_failed)
     if omitted > 0:

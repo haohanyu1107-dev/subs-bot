@@ -218,6 +218,29 @@ def case_probe_batching():
           asyncio.iscoroutinefunction(SPR.real_probe) and asyncio.iscoroutinefunction(SPR.speed_probe))
 
 
+def case_error_text():
+    print()
+    print("[error] 失败行的错误文案")
+    check("按返回码给出的人话原样保留", F.short_error("服务端空响应") == "服务端空响应")
+    check("去掉 curl 原文前缀",
+          F.short_error("服务端空响应: curl: (52) Empty reply from server") == "服务端空响应: Empty reply…",
+          repr(F.short_error("服务端空响应: curl: (52) Empty reply from server")))
+    long = "连接超时: curl: (28) Connection timed out after 6001 milliseconds"
+    short = F.short_error(long, 26)
+    check("超宽时截断并补省略号", short.endswith("…") and F._disp_width(short) <= 26,
+          f"{short!r} 宽 {F._disp_width(short)}")
+    check("截断不切出半句 curl 记号", "(5" not in short and "curl:" not in short, repr(short))
+    check("空错误不炸", F.short_error(None) == "")
+    judge = SPR._judge_sample({"code": 0, "ttfb": 0.0, "total": 0.0, "size": 0}, 52)
+    check("rc=52 只给一句人话（不再拼 curl 原文）", judge == (False, "服务端空响应"), str(judge))
+    res = [F.ProbeResult("坏节点", "vless", "1.2.3.4", 443, False, None,
+                         "服务端空响应: curl: (52) Empty reply from server")]
+    report = F.format_probe_report(res, mode="real")
+    line = [ln for ln in report.splitlines() if "坏节点" in ln][0]
+    check("报告失败行不再出现 curl 原文", "curl:" not in line and "(5)" not in line, line)
+    check("报告失败行仍标红并给出原因", line.startswith("🔴") and "服务端空响应" in line, line)
+
+
 def main():
     case_sample_parse()
     case_judge()
@@ -228,6 +251,7 @@ def main():
     case_measure_min_of_samples()
     case_fallback_on_dead_target()
     case_probe_batching()
+    case_error_text()
     print(f"\n真实延迟测试：{len(PASS)} 通过 / {len(FAIL)} 失败")
     if FAIL:
         print("失败项：" + "；".join(FAIL))

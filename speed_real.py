@@ -238,9 +238,12 @@ async def _curl_latency(port: int, url: str, timeout: float) -> tuple[dict[str, 
     rc = int(proc.returncode or 0)
     ok, why = _judge_sample(sample, rc)
     if not ok and rc and not sample.get("code"):
-        tail = (err or b"").decode("utf-8", "ignore").strip().splitlines()
-        if tail:
-            why = f"{why}: {tail[-1][:60]}"
+        # 已按返回码给出人话时不再追加 curl 原文：
+        # "服务端空响应: curl: (52) Empty reply from server" 只会让报告行被截断成半句
+        if rc not in (6, 7, 28, 35, 52):
+            tail = (err or b"").decode("utf-8", "ignore").strip().splitlines()
+            if tail:
+                why = f"{why}: {tail[-1][:60]}"
     return sample, rc, "" if ok else why
 
 
@@ -314,6 +317,15 @@ async def _probe_batch(nodes: list[dict[str, Any]], timeout: float, samples: int
         shutil.rmtree(dirpath, ignore_errors=True)
 
 
+def _failed(node: dict[str, Any], exc: BaseException) -> ProbeResult:
+    """把一个节点的失败原因写成「配置问题: …」，与「连不上」区分开。"""
+    detail = " ".join(str(exc).split())[:80] or exc.__class__.__name__
+    return ProbeResult(
+        str(node.get("name") or "?"), str(node.get("type") or ""),
+        str(node.get("server") or ""), int(node.get("port") or 0), False, None, f"配置问题: {detail}",
+    )
+
+
 async def latency_probe(
     nodes: list[dict[str, Any]],
     timeout: float = LAT_MAX_TIME,
@@ -326,27 +338,22 @@ async def latency_probe(
     size = max(1, int(batch or LAT_BATCH))
     count = max(1, int(samples or LAT_SAMPLES))
     results: list[ProbeResult] = []
-    def _failed(node: dict[str, Any], why: str) -> ProbeResult:
-        return ProbeResult(str(node.get("name") or "?"), str(node.get("type") or ""),
-                           str(node.get("server") or ""), int(node.get("port") or 0),
-                           False, None, why)
-
     for start in range(0, len(nodes), size):
         chunk = nodes[start:start + size]
         try:
             results.extend(await _probe_batch(chunk, timeout, count))
-            continue
-        except Exception:  # noqa: BLE001
-            if len(chunk) == 1:
-                results.append(_failed(chunk[0], "内核不可用"))
+        except Exception as exc:  # noqa: BLE001
+            # 一条坏节点（公告/占位/畸形）会让 mihomo 拒绝整份配置。
+            # 所以整批失败后必须逐个重试，把坏节点钉成「配置问题」，别把同批的好节点一起判死。
+            # 现场案例：订阅首条是「剩余流量：987.15 GB」，整批 4 个节点全被标「内核不可用」。
+            if len(chunk) > 1:
+                for node in chunk:
+                    try:
+                        results.extend(await _probe_batch([node], timeout, count))
+                    except Exception as exc2:  # noqa: BLE001
+                        results.append(_failed(node, exc2))
                 continue
-        # 2026-11-28：一个节点的配置不被内核接受（公告/流量条节点常见）会让整批
-        # 起不来。逐个重试，别把同批的好节点一起判死。
-        for node in chunk:
-            try:
-                results.extend(await _probe_batch([node], timeout, count))
-            except Exception:  # noqa: BLE001
-                results.append(_failed(node, "配置不被内核接受"))
+            results.append(_failed(chunk[0], exc))
     # 补上被 to_clash 过滤掉的节点（畸形/占位），避免报告丢节点
     seen = {r.node_name for r in results}
     for n in nodes:
