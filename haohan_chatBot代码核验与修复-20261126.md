@@ -439,3 +439,15 @@ mihomo 校验整份 `config.yml` 时拒绝，`_probe_batch` 抛异常，`latency
 - 修法：`db.delete_sub_hard` 物理删副本（首版漏 `commit`，被连接池 `_release` 的 rollback 吞掉——已补）；`collapse_collect_rows` 只留最小 id 并在 `ensure_collect_sub` 与启动时自愈；`render_list` 过滤 `collect://`，入口只留「🧩 节点合集」。
 - 数据：删前 `subs.db` 快照 + 741 节点 JSON 备份到 `/root/subs-bot-backups/`，未回灌面板。
 - 门禁：`tests/test_collect_singleton.py` 14 项；全套 53 个测试文件全绿。
+
+### 9.9 追加：格式列表升级为格式工厂（`a866365`）
+
+- 旧实现 `cmd_formats` 只回 `AB.formats_text()` 静态说明 —— 用户 m01646「格式列表实际没有什么用处，给我增加功能进去」。
+- 现在：`format_factory_panel` 现算合集统计 + 8 个按钮（智能适配 / 四个平台 / 全部格式 txt / 合集 / 主菜单）；`fmt:c:platform:<p>` 进客户端二级菜单，`fmt:c:<client>` 直接发合集短链卡片（复制 + 二维码 + 一键导入），`fmt:all` 发 `合集-全部格式-*.txt`。
+- 取链实现收敛为 `_send_collect_link()`，`collect:fmt` 与 `fmt:` 共用，删掉重复内联逻辑。
+- 门禁：`tests/test_format_factory.py` 37 项、`test_callback_sweep.py` 45 项（新增 `fmt:c:smart`/`fmt:all`）、`test_menu_labels_live.py` 期望值改「格式工厂」；全套 54 个测试文件全绿、pyflakes 0。
+- 实机：面板 `合集 18 条 · 有效 18 个节点`；短链 `/s/JNEx3nwt` → `200 · 10984 B · text/yaml`；`send_document msg_id=2629` → `delete_message True`。
+
+### 9.10 运维备忘：SSH 走跳板
+
+`192.236.222.232` 直连会超时，统一走 `lightsail-syd`：`ssh lightsail-syd true` 验跳板 → `ssh -J lightsail-syd root@192.236.222.232`；本机 `Host vps` 已配 ProxyJump + BatchMode。
