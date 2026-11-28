@@ -52,44 +52,30 @@ class ProbeResult:
     ok: bool
     latency_ms: float | None = None
     error: str = ""
-    # 真实测速（国内源）才有：下行字节/秒、采样字节数、命中的测速源
-    down_bps: float | None = None
-    bytes_down: int = 0
-    speed_url: str = ""
-
-    @property
-    def mb_per_s(self) -> float | None:
-        """下行速率（MB/s），未测速时返回 None。"""
-        if not self.down_bps:
-            return None
-        return round(float(self.down_bps) / (1024 * 1024), 2)
-
-    @property
-    def mbps(self) -> float | None:
-        """下行带宽（Mbps）。"""
-        if not self.down_bps:
-            return None
-        return round(float(self.down_bps) * 8 / 1_000_000, 1)
 
 
-def fmt_speed(bps: float | None) -> str:
-    """速率人话：< 1 MB/s 用 KB/s，避免满屏 0.0 MB/s。"""
-    if not bps or bps <= 0:
+def fmt_latency(ms: float | None) -> str:
+    """延迟人话：1 秒以内用整数毫秒，超过就换秒——死节点偶尔会报到十几秒。"""
+    if ms is None:
         return "—"
-    if bps < 1024 * 1024:
-        return f"{bps / 1024:.0f} KB/s"
-    return f"{bps / (1024 * 1024):.2f} MB/s"
+    value = float(ms)
+    if value < 1000:
+        return f"{value:.0f} ms"
+    return f"{value / 1000:.1f} s"
 
 
-def speed_grade(bps: float | None) -> str:
-    """速率分档：>= 8 MB/s 算好，>= 2 MB/s 可用，其余偏慢。"""
-    if not bps or bps <= 0:
+def latency_grade(ms: float | None) -> str:
+    """延迟分档（国内目标实测口径）：<=120 ms 顺畅，<=250 可用，<=500 偏慢，其余红。"""
+    if ms is None:
         return "🔴"
-    if bps >= 8 * 1024 * 1024:
+    value = float(ms)
+    if value <= 120:
         return "🟢"
-    if bps >= 2 * 1024 * 1024:
+    if value <= 250:
         return "🟡"
-    return "🟠"
+    if value <= 500:
+        return "🟠"
+    return "🔴"
 
 
 @dataclass(slots=True)
@@ -347,61 +333,54 @@ def parse_rule_command(raw: str) -> SubscriptionRule | None:
     return SubscriptionRule(action=action, value=value, replacement=replacement)
 
 
-def _format_speed_report(results: list[ProbeResult], ok: list[ProbeResult], failed: list[ProbeResult]) -> str:
-    """真实网速报告：按下行速率降序，带延迟与分档色标。"""
-    ranked = sorted(ok, key=lambda r: r.down_bps or 0, reverse=True)
+def _format_real_report(results: list[ProbeResult], ok: list[ProbeResult], failed: list[ProbeResult]) -> str:
+    """真实延迟报告（国内目标）：按端到端延迟升序，带分档色标。"""
+    ranked = sorted(ok, key=lambda r: r.latency_ms or 0)
     display_ok = ranked[:10]
     display_failed = failed[:5]
     lines = [
-        f"🚀 <b>真实网速测试（国内源）</b> — 成功 {len(ok)} / 失败 {len(failed)}",
-        (f"<i>共测 {len(results)} 个节点：经 mihomo 真实下载国内镜像样本，"
-         "按下行速率降序；并发共享服务器出口带宽，数值偏保守。</i>"),
+        f"📶 <b>真实延迟测试（国内目标）</b> — 成功 {len(ok)} / 失败 {len(failed)}",
+        (f"<i>共测 {len(results)} 个节点：经 mihomo 访问国内探测目标"
+         "（vivo / 小米 / 华为 generate_204），每节点采样 3 次取最小值，"
+         "按真实延迟升序。</i>"),
         "",
     ]
     for result in display_ok:
-        # 这里的 ms 是「首字节到达时间」（curl time_starttransfer），不是下载耗时，
-        # 所以显式写「首字节」，避免被当成速率读数或 RTT。
-        latency = (
-            f"首字节 {result.latency_ms:.0f} ms" if result.latency_ms else "首字节   —"
-        )
         lines.append(
-            f"{speed_grade(result.down_bps)} {fmt_speed(result.down_bps):>10} · "
-            f"{latency} · "
+            f"{latency_grade(result.latency_ms)} {result.latency_ms:>6.0f} ms · "
             f"{html.escape(result.node_type[:10])} · "
             f"{html.escape(result.node_name[:18])}"
         )
     for result in display_failed:
         lines.append(
-            f"🔴     {'失败':>10} · {html.escape(result.node_type[:10])} · "
+            f"🔴   失败 · {html.escape(result.node_type[:10])} · "
             f"{html.escape(result.node_name[:18])} "
             f"({html.escape(result.error[:16])})"
         )
-    speeds = sorted(float(r.down_bps) for r in ranked if r.down_bps)
-    if speeds:
-        mid = speeds[len(speeds) // 2] if len(speeds) % 2 else (
-            speeds[len(speeds) // 2 - 1] + speeds[len(speeds) // 2]) / 2
+    values = sorted(float(r.latency_ms) for r in ranked if r.latency_ms)
+    if values:
+        mid = values[len(values) // 2] if len(values) % 2 else (
+            values[len(values) // 2 - 1] + values[len(values) // 2]) / 2
         lines.append("")
         lines.append(
-            f"<i>最快 {fmt_speed(speeds[-1])} ｜ 中位 {fmt_speed(mid)} ｜ "
-            f"{len(speeds)} 个节点测到有效速率</i>"
+            f"<i>最低 {fmt_latency(values[0])} ｜ 中位 {fmt_latency(mid)} ｜ "
+            f"{len(values)} 个节点测得延迟</i>"
         )
     return "\n".join(lines)
 
 
-def speed_summary_line(results: list[ProbeResult], label: str = "最快节点") -> str:
-    """给「更新订阅」这类流程用的一行速率小结；没测到就返回空串。"""
+def latency_summary_line(results: list[ProbeResult], label: str = "最低延迟") -> str:
+    """给「更新订阅」这类流程用的一行延迟小结；没测到就返回空串。"""
     ranked = sorted(
-        (r for r in results if r.ok and r.down_bps),
-        key=lambda r: r.down_bps or 0,
-        reverse=True,
+        (r for r in results if r.ok and r.latency_ms),
+        key=lambda r: r.latency_ms or 0,
     )
     if not ranked:
         return ""
     best = ranked[0]
-    latency = f" · {best.latency_ms:.0f} ms" if best.latency_ms else ""
     return (
-        f"🚀 {label}：{html.escape(best.node_name[:24])} "
-        f"{fmt_speed(best.down_bps)}{latency}"
+        f"📶 {label}：{html.escape(best.node_name[:24])} "
+        f"{fmt_latency(best.latency_ms)}"
     )
 
 
@@ -410,17 +389,15 @@ def format_probe_report(results: list[ProbeResult], mode: str = "tcp") -> str:
         return "没有可测试的节点。"
     ok = [result for result in results if result.ok]
     failed = [result for result in results if not result.ok]
-    if mode == "speed":
-        return _format_speed_report(results, ok, failed)
+    if mode in ("real", "speed"):
+        return _format_real_report(results, ok, failed)
     # 手机一屏放得下 10 活 + 5 死，再多就得滑动，体验差
     display_ok = sorted(ok, key=lambda item: item.latency_ms or 0)[:10]
     display_failed = failed[:5]
     lines = [
-        f"📶 <b>{'真实外网延迟测试' if mode == 'real' else '延迟测试'}</b> — 成功 {len(ok)} / 失败 {len(failed)}",
-        (f"<i>共测试 {len(results)} 个节点，"
-         + ("经 mihomo 代理真实出网（HTTP 204 才计活），按端到端耗时升序。"
-            if mode == "real" else "TCP 连接耗时按升序展示（未做真实出网验证）。")
-         + "</i>"),
+        f"📶 <b>延迟测试</b> — 成功 {len(ok)} / 失败 {len(failed)}",
+        (f"<i>共测试 {len(results)} 个节点，TCP 连接耗时按升序展示"
+         "（未做真实出网验证，仅供连通性参考）。</i>"),
         "",
     ]
     for result in display_ok:

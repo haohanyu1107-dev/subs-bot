@@ -66,8 +66,8 @@ def case_main_kb():
     check(f"全部标签显示宽度相同（实测 {widths}）", len(widths) == 1, str(widths))
     all_labels = labels(bot.MAIN_KB)
     check("标签无重复", len(all_labels) == len(set(all_labels)))
-    check("不再出现旧的「📶 延迟测试」", "📶 延迟测试" not in all_labels, str(all_labels))
-    check("换成「🚀 网速测试」", "🚀 网速测试" in all_labels)
+    check("主菜单是「📶 延迟测试」", "📶 延迟测试" in all_labels, str(all_labels))
+    check("没有误写成「🚀 网速测试」", "🚀 网速测试" not in all_labels)
 
 
 def case_menu_dispatch():
@@ -99,8 +99,8 @@ def case_detail_keyboard():
         "sub:editurl:7:2", "sub:tokenask:7:2", "sub:delask:7:2", "sub:back:2",
     ]
     check("callback_data 与旧版逐条一致（换排版不动协议）", got == expect, f"{got}")
-    check("网速测试按钮文案已换", "🚀 网速测试" in labels(kb))
-    check("没有残留「📶 延迟测试」", "📶 延迟测试" not in labels(kb))
+    check("详情页按钮是「📶 延迟测试」", "📶 延迟测试" in labels(kb), str(labels(kb)))
+    check("没有「🚀 网速测试」残留", "🚀 网速测试" not in labels(kb))
     kb0 = subs_list.detail_keyboard(7, 0, 0)
     check("节点数未知时标签退化为「📦 节点列表」", "📦 节点列表" in labels(kb0))
 
@@ -125,7 +125,7 @@ def case_list_keyboard():
 
 
 def case_update_all_keyboard():
-    print("\n[5] 「更新所有」结果键盘 + 抽样测速静默降级")
+    print("\n[5] 「更新所有」结果键盘 + 延迟抽样静默降级")
     async def run():
         real_list = bot.store.list_subs
         real_refresh = bot.refresh_sub
@@ -152,7 +152,7 @@ def case_update_all_keyboard():
     rows = kbd.rows_of(kb)
     check("结果键盘 2/2/1", [len(r) for r in rows] == [2, 2, 1], str([len(r) for r in rows]))
     check("过 kbd 网格校验", kbd.validate_grid(kb) == [], str(kbd.validate_grid(kb)))
-    check("没有内核时不硬塞测速段（静默跳过）", "网速抽样" not in text, text[-120:])
+    check("没有内核时不硬塞延迟段（静默跳过）", "延迟抽样" not in text, text[-120:])
 
 
 def case_collect_panel():
@@ -195,7 +195,7 @@ def case_collect_panel():
     check("合集面板过 kbd 网格校验", kbd.validate_grid(kb) == [], str(kbd.validate_grid(kb)))
     check("动作区两列 + 末行全宽", [len(r) for r in rows] == [2, 2, 2, 1],
           str([len(r) for r in rows]))
-    check("测速按钮改叫「🚀 测速/清理」", "🚀 测速/清理" in labels(kb), str(labels(kb)))
+    check("合集按钮叫「📶 延迟测试/清理」", "📶 延迟测试/清理" in labels(kb), str(labels(kb)))
 
 
 def main():

@@ -33,7 +33,7 @@ async def main():
     print("  合集订阅已创建: id=%s" % sub["id"])
 
     print()
-    print("=== Step 2: 用户点「📶 测速/清理」===")
+    print("=== Step 2: 用户点「📶 延迟测试/清理」===")
     nodes = await bot.collect_nodes(uid)
     print("  待测节点: %d 个" % len(nodes))
     results = await bot.run_latency_test(nodes, timeout=2.0)

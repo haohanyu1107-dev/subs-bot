@@ -423,7 +423,7 @@ def detail_text(
 ) -> str:
     """订阅详情正文。
 
-    ``extra`` 是调用方追加的一段补充（目前用于刷新后带回的国内测速小结），
+    ``extra`` 是调用方追加的一段补充（目前用于刷新后带回的国内延迟小结），
     放在末尾的原始链接之前 —— 链接永远是最后一行，用户闭眼点得着。
     """
     if nodes is None:
@@ -501,14 +501,14 @@ def detail_keyboard(sub_id: int, page: int = 0, node_count: int = 0) -> InlineKe
     于是两列在整张键盘内是一条竖线。动作按「看 → 测 → 改 → 管 → 退」分组排，
     同类相邻，肌肉记忆不用每次重找。
 
-    2026-11-28：把「📶 延迟测试」换成「🚀 网速测试」——按钮点下去跑的是国内
-    镜像真实下载测速（speed_real.speed_probe），不再只报 TCP 握手耗时。
+    2026-11-28：按钮文案统一成「📶 延迟测试」——点下去经代理访问国内
+    generate_204 目标量真实延迟（speed_real.latency_probe），不是 TCP 握手耗时。
     """
     node_label = f"📦 节点·{node_count}" if node_count else "📦 节点列表"
     rows = [
         [
             InlineKeyboardButton("🔄 刷新订阅", callback_data=f"sub:refresh:{sub_id}:{page}"),
-            InlineKeyboardButton("🚀 网速测试", callback_data=f"sub:ping:{sub_id}"),
+            InlineKeyboardButton("📶 延迟测试", callback_data=f"sub:ping:{sub_id}"),
         ],
         [
             InlineKeyboardButton(node_label, callback_data=f"sub:vn:{sub_id}:{page}:0"),
