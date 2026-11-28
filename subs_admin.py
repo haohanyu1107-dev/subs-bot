@@ -228,8 +228,15 @@ async def handle(data: str, q, context: ContextTypes.DEFAULT_TYPE,
         subs = await store.list_subs(user_id)
         doomed = [x for x in subs if subscription_deletable(x)]
         detail = failed_detail_lines(subs, doomed, 10, order=subs)
-        removed = 0
+        removed = kept = 0
+        kept_alive: list[str] = []
         for sub in doomed:
+            # 源站 4xx/410 不等于节点已死：存量节点还有能连的就保留（用户口径 2026-11-28）
+            alive, alive_n = await _fmt().sub_nodes_alive(sub)
+            if alive:
+                kept += 1
+                kept_alive.append(f"{html.escape(str(sub.get('name') or '未命名')[:24])}（{alive_n} 个可连）")
+                continue
             if await store.delete_sub(user_id, int(sub["id"])):
                 removed += 1
         done_kb = InlineKeyboardMarkup([
@@ -239,6 +246,9 @@ async def handle(data: str, q, context: ContextTypes.DEFAULT_TYPE,
             ]
         ])
         text = f"✅ 已删除 {removed} 条失效/耗尽/过期订阅。"
+        if kept:
+            text += f"\n🟢 保留 {kept} 条「链接已失效但存量节点仍可连接」的订阅"
+            text += "\n<i>" + "、".join(kept_alive[:8]) + ("…" if len(kept_alive) > 8 else "") + "</i>"
         text += "\n<i>30 天内可在「♻️ 回收站」恢复</i>"
         if detail:
             text += f"\n\n{detail}"

@@ -1593,6 +1593,28 @@ def subscription_health(sub):
 def subscription_deletable(sub) -> bool:
     """一键删除只删确认失效：与 Node bot deletableGroups 同一规则。"""
     return subscription_health_full(sub)[2]
+
+
+async def sub_nodes_alive(sub, limit: int = 12, timeout: float = 2.5) -> tuple[bool, int]:
+    """存量节点是否还有活口 → (有活口?, 活口数)。
+
+    用于「删除疑似失效」前的复核。源站 403/410/token 失效只说明**拉不到新节点**，
+    库里上次抓到的节点可能仍在跑（2026-11-28 实测三条 403/410 订阅各有 12~20 个
+    节点可连）。这种情况下按用户口径保留，不计入失效删除。
+    """
+    try:
+        nodes = json.loads(sub.get("nodes_json") or "[]")
+    except Exception:  # noqa: BLE001
+        nodes = []
+    if not nodes:
+        return False, 0
+    sample = nodes[: max(1, int(limit))]
+    try:
+        results = await SPR.latency_probe(sample, timeout=timeout, batch=8, samples=1)
+    except Exception:  # noqa: BLE001
+        return False, 0
+    ok = [x for x in results if getattr(x, "ok", False) and getattr(x, "latency_ms", None)]
+    return bool(ok), len(ok)
 def subscription_health_stats(groups):
     labels = [('valid','正常'),('temporary','暂时失败'),('suspect','疑似失效'),('drained','耗尽'),('expired','过期'),('unknown','待检查')]
     return ' | '.join(f'{label}:{len(groups[key])}' for key, label in labels)
