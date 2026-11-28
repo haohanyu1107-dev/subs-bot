@@ -4,6 +4,8 @@ import base64
 import asyncio
 import ipaddress
 import json
+import logging
+import os
 import re
 import time
 import socket
@@ -14,6 +16,8 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 import aiohttp
 import yaml
 from subs_features import SubscriptionRule, apply_subscription_rules
+
+log = logging.getLogger(__name__)
 
 
 # ── 2026-10-25：YAML 解析/序列化全局走 libyaml（C 实现）────────────────
@@ -1077,14 +1081,14 @@ def fetch_err_kind(err: str) -> str:
     return "other"
 
 
-def _fetch_err_text(e: BaseException) -> str:
+def _fetch_err_text(e: BaseException, url: str = "") -> str:
     """网络异常 → 带类型前缀的错误文本，例如「[dns] 域名解析失败：…」。"""
     import asyncio as _asyncio
     raw = str(e) or type(e).__name__
     if isinstance(e, (_asyncio.TimeoutError, TimeoutError)):
         return "[timeout] 连接超时"
     if isinstance(e, aiohttp.ClientConnectorCertificateError) or isinstance(e, aiohttp.ClientSSLError):
-        return "[tls] TLS 证书异常：" + raw[:120]
+        return "[tls] TLS 证书异常：" + raw[:120] + _tls_help(url)
     if isinstance(e, aiohttp.ClientConnectorError):
         os_err = getattr(e, "os_error", None)
         import socket as _socket
@@ -1230,6 +1234,7 @@ async def _fetch_subscription_once(url: str, timeout: int, user_agent: str) -> t
                     target, headers=headers,
                     timeout=aiohttp.ClientTimeout(total=timeout),
                     allow_redirects=False,
+                    ssl=_insecure_ssl_for(target),
                 )
                 location = resp.headers.get("Location") if resp.status in (301, 302, 303, 307, 308) else None
                 if not location:
@@ -1308,7 +1313,7 @@ async def _fetch_subscription_once(url: str, timeout: int, user_agent: str) -> t
                     return [], meta, "[parse] 未解析到有效节点；新增链接不会保存，已有订阅保留旧数据"
                 return nodes, meta, None
     except Exception as e:
-        return [], {"traffic_used": None, "traffic_total": None, "expire_at": None, "profile_name": None}, _fetch_err_text(e)
+        return [], {"traffic_used": None, "traffic_total": None, "expire_at": None, "profile_name": None}, _fetch_err_text(e, url)
 
 
 def classify_error_body(status: int, body: str) -> str:
@@ -1352,6 +1357,47 @@ SUB_UA_ROTATION = (
     "Shadowrocket/3488 CFNetwork/3826.500.131 Darwin/24.5.0",
     FALLBACK_SUB_UA,
 )
+
+# 2026-11-28：有些机场面板用自签证书（实测 wb2api.haohannb.cc.cd 回的是
+# CN=michaelsub.ipv64.de 的自签证书），浏览器点「继续访问」就过，脚本直接 TLS 失败，
+# 整条订阅被标成不可用。默认仍然校验证书；只有把域名写进 SUB_INSECURE_HOSTS 才放行，
+# 且每次放行打一条 warning —— 不静默降级，也不让一条证书把可用订阅判死。
+SUB_INSECURE_HOSTS = frozenset(
+    item.strip().lower().lstrip(".")
+    for item in (os.getenv("SUB_INSECURE_HOSTS", "") or "").replace(";", ",").split(",")
+    if item.strip()
+)
+_INSECURE_WARNED: set[str] = set()
+
+
+def _url_host(url: str) -> str:
+    try:
+        return (urlparse(str(url or "")).hostname or "").lower()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _insecure_ssl_for(url: str) -> bool | None:
+    """命中 SUB_INSECURE_HOSTS 时返回 False（关闭证书校验），否则 None（交给 aiohttp 默认）。
+
+    支持 `example.com`（自身与所有子域）和 `*.example.com`（只子域，写法等价处理）。
+    """
+    host = _url_host(url)
+    if not host or not SUB_INSECURE_HOSTS:
+        return None
+    for item in SUB_INSECURE_HOSTS:
+        bare = item[2:] if item.startswith("*.") else item
+        if host == bare or host.endswith("." + bare):
+            if host not in _INSECURE_WARNED:
+                _INSECURE_WARNED.add(host)
+                log.warning("SUB_INSECURE_HOSTS 放行证书校验：%s", host)
+            return False
+    return None
+
+
+def _tls_help(url: str) -> str:
+    host = _url_host(url) or "该域名"
+    return f"；如确认该源可信，把 {host} 写进 .env 的 SUB_INSECURE_HOSTS"
 
 _PLACEHOLDER_NAME_RE = re.compile(
     r"下载次数|重新领取|请续费|已到期|已过期|流量.{0,8}(用完|用尽)|用完|用尽|请购买|已失效"
