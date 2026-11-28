@@ -25,7 +25,6 @@ os.environ["DATA_DIR"] = TMP
 os.environ.setdefault("BOT_TOKEN", "TEST:NO-SEND")
 os.environ.setdefault("ALLOWED_USER_IDS", "8599860611")
 os.environ.setdefault("SUBSTORE_URL", "http://127.0.0.1:18990")
-os.environ.setdefault("PUBLIC_BASE_URL", "https://subs.example.test")
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
@@ -111,7 +110,8 @@ async def main() -> int:
     text, kb = await B.format_factory_panel(UID)
     cbs = cb_data(kb)
     check("统计有效节点 3", "有效 <b>3</b>" in text, text[:120])
-    check("带部署域名", "subs.example.test" in text, text[:120])
+    base_host = B.PUBLIC_BASE_URL.replace("https://", "").replace("http://", "").rstrip("/")
+    check("带部署域名", base_host in text, text[:120])
     check("智能适配按钮", "fmt:c:smart" in cbs, cbs)
     for p in ("android", "ios", "desktop", "generic"):
         check(f"平台按钮 {p}", f"fmt:c:platform:{p}" in cbs, cbs)
@@ -138,7 +138,7 @@ async def main() -> int:
         cbs3 = cb_data(mark) if mark else []
         m = re.search(r"/s/([A-Za-z0-9_\-]+)", t)
         code_clash = m.group(1) if m else ""
-        check("含部署域名短链", "subs.example.test/s/" in t, t[:200])
+        check("含部署域名短链", f"{B.PUBLIC_BASE_URL}/s/" in t, t[:200])
         check("返回键回工厂", "fmt:home" in cbs3, cbs3)
         has_copy = any(getattr(b, "copy_text", None) is not None
                        for row in (mark.inline_keyboard if mark else []) for b in row)
@@ -154,7 +154,7 @@ async def main() -> int:
     check("有表头", lines and lines[0].startswith("格式"), lines[:2])
     rows = lines[1:]
     check("格式数量 >= 10", len(rows) >= 10, len(rows))
-    check("每行含短链", all("subs.example.test/s/" in r for r in rows), rows[:2])
+    check("每行含短链", all(f"{B.PUBLIC_BASE_URL}/s/" in r for r in rows), rows[:2])
     check("kind 去重", len({r.split("\t")[1] for r in rows}) == len(rows), len(rows))
     q = await tap("fmt:all")
     check("fmt:all 先回面板", bool(q.edited), q.answers)

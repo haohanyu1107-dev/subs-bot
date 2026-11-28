@@ -178,6 +178,8 @@ def build_cases(ids: dict) -> list[tuple[str, bool]]:
     map_id = ids["map_id"]
     return [
     ("noop", False),
+    ("fmt:c:smart", False),
+    ("fmt:all", False),
     ("list:home", True),
     ("list:page:0", True),
     ("list:jump", False),
@@ -241,7 +243,9 @@ async def main():
                    "sub:refresh:", "sub:ping:", "sub:exit", "share:c:", "auth:ok:",
                    "auto:", "guard:", "list:page:", "deadnodes:page:")
     for path in sorted(os.listdir(ROOT)):
-        if not path.endswith(".py") or path in ("bot.py",):
+        # 跳过 bot.py（自有专项覆盖）与一次性脚本（_patch_*/_probe_* 等），
+        # 它们不参与运行时键盘；归档脚本更不该被当成未覆盖的菜单。
+        if not path.endswith(".py") or path in ("bot.py",) or path.startswith("_"):
             continue
         src = open(os.path.join(ROOT, path), encoding="utf-8").read()
         for line in src.splitlines():
