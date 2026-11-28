@@ -1012,6 +1012,8 @@ async def auto_refresh_summary(
     return "\n".join(lines), changed
 async def render_list(user_id: int, page: int = 0, sort_mode: str | None = None) -> tuple[str, InlineKeyboardMarkup]:
     subs = await store.list_subs(user_id, with_nodes=False)
+    # 合集是虚拟指针（节点在 temp_nodes），列表不再给它留一行；入口只有「🧩 节点合集」
+    subs = [s for s in subs if not str(s.get("url") or "").startswith("collect://")]
     if sort_mode is None:
         try:
             saved = await store.get_feature_setting(int(user_id), "sort_mode", "默认")
@@ -2855,8 +2857,43 @@ async def dedupe_collect(user_id: int) -> int:
             continue
         seen.add(key)
     return removed
+async def collapse_collect_rows(user_id: int) -> int:
+    """同一个人只允许一条 collect:// 指针；重复的当场收敛掉，返回删了几条。
+
+    为什么会有重复：单节点合集的「订阅行」只是给列表/详情页用的指针，节点本体在
+    temp_nodes。恢复旧备份、并发脚本重建、手动 add_sub 都会再造出一条，用户就会在
+    订阅列表里看到两个「单节点合集 [? GB] 未知」。面板本身只读 temp_nodes，所以删
+    副本不丢节点。
+    """
+    try:
+        subs = await store.list_subs(user_id, with_nodes=False)
+    except Exception as e:  # noqa: BLE001
+        log.warning("收敛合集指针时读列表失败: %s", e)
+        return 0
+    rows = [s for s in subs if str(s.get("url") or "") == COLLECT_URL]
+    if len(rows) <= 1:
+        return 0
+    rows.sort(key=lambda s: int(s["id"]))
+    keep = rows[0]
+    gone = 0
+    for s in rows[1:]:
+        try:
+            ok = await store.delete_sub_hard(user_id, int(s["id"]))
+        except Exception as e:  # noqa: BLE001
+            log.warning("删除重复合集指针 id=%s 失败: %s", s.get("id"), e)
+            continue
+        if ok:
+            gone += 1
+            log.warning(
+                "重复的合集指针已收敛：删除 id=%s，保留 id=%s（节点在 temp_nodes，不受影响）",
+                s.get("id"), keep.get("id"),
+            )
+    return gone
+
+
 async def ensure_collect_sub(user_id: int) -> dict[str, Any] | None:
     """确保合集在订阅列表里存在；没有节点时返回 None。"""
+    await collapse_collect_rows(user_id)
     rows = await store.list_temp(user_id)
     if not rows:
         return None
@@ -6319,6 +6356,14 @@ async def amain() -> None:
         # 加载授权名单（auth_users 表 → 内存镜像，供同步的 allowed() 使用）
         await reload_approved()
         log.info("授权名单已加载：%d 人（管理员 %d 人）", len(APPROVED_IDS), len(ADMIN_IDS))
+        # 启动自愈：旧备份恢复/并发脚本会造出重复的 collect:// 指针，开服就收敛掉
+        for _uid in sorted(set(ADMIN_IDS) | set(APPROVED_IDS)):
+            try:
+                _n = await collapse_collect_rows(int(_uid))
+                if _n:
+                    log.info("启动自愈：收敛 %d 条重复合集指针（user=%s）", _n, _uid)
+            except Exception as _e:  # noqa: BLE001
+                log.warning("启动自愈收敛合集指针失败（user=%s）: %s", _uid, _e)
         # 2026-11-27：fail-closed 的最后一道闸。既没管理员也没已审批用户时，
         # allowed() 对所有人返回 False，deny() 会给申请页但没人能批 ——
         # 与其线上静默变成「谁都不能用」，不如启动即失败并在 journal 里说清原因。

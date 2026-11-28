@@ -473,6 +473,26 @@ class Store:
             )
             return [dict(r) for r in await cur.fetchall()]
 
+    async def delete_sub_hard(self, user_id: int, sub_id: int) -> bool:
+        """物理删除一条订阅（不进回收站）。
+
+        只用于「同一 URL 的重复指针」这类零价值副本：单节点合集的 collect:// 行是
+        虚拟指针（节点在 temp_nodes），历史恢复/并发导入会造出多份，进回收站只会
+        把回收站也弄脏。
+        """
+        async with self.connection() as db:
+            cur = await db.execute(
+                "DELETE FROM subscriptions WHERE user_id=? AND id=?", (user_id, sub_id)
+            )
+            gone = cur.rowcount > 0
+            if gone:
+                # 刷新策略行跟着走，防 streak/interval 孤儿残留
+                await db.execute("DELETE FROM subscription_refresh WHERE sub_id=?", (sub_id,))
+            # 必须显式 commit：连接池的 _release 见到 in_transaction 就 rollback（db.py 里的兜底），
+            # 少了这一行就是「函数返回 True 但行还在」——本轮真踩到了。
+            await db.commit()
+            return gone
+
     async def restore_deleted(self, user_id: int, deleted_id: int) -> dict[str, Any] | None:
         async with self.connection() as db:
             # Serialize claims of a recycle-bin item (double-click/concurrent restore).
