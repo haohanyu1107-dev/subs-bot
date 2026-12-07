@@ -81,6 +81,7 @@ from convert import (
     parse_share_link,
     remain_text,
     sanitize_nodes,
+    strip_placeholder_nodes,
     to_base64_sub,
     to_clash,
     to_egern,
@@ -141,6 +142,7 @@ import probe_rich as PR
 from convert import fetch_err_kind
 import probe_page as PP
 from probe_limiter import PROBE_LIMITER
+import subs_features as _SF
 from subs_features import (
     ProbeResult,
     format_probe_report,
@@ -676,6 +678,14 @@ async def _refresh_sub_impl(user_id: int, sub: dict[str, Any], rename: bool = Fa
 # 否则会拿到别人的抓取结果。
 _REFRESH_INFLIGHT: dict[tuple[int, int, bool], asyncio.Task] = {}
 
+# 2026-12-07：自动刷新撞到限流/WAF（429 等）时不再白等一整个间隔。
+# 记下 sub_id -> 允许重试的时间戳；到点把 last_checked_at 拉回过去，
+# 让 list_due_subscriptions 立刻重新捞它（不缩短正常间隔，只补失败重试）。
+_REFRESH_RETRY_AT: dict[int, float] = {}
+REFRESH_RETRY_DELAY = 600        # 失败后 10 分钟重试
+REFRESH_RETRY_MAX_STREAK = 3     # 连续失败 3 次就放弃，等下一个正常间隔
+
+
 
 async def refresh_sub(user_id: int, sub: dict[str, Any], rename: bool = False,
                       *, fetch_result: tuple | None = None) -> dict[str, Any]:
@@ -853,7 +863,7 @@ async def render_rules(user_id: int, sub_id: int) -> tuple[str, InlineKeyboardMa
     lines.append("<i>规则只影响输出，不会删除原订阅节点。</i>")
     return "\n".join(lines), _rule_keyboard(rules, sub_id)
 # 真实延迟是否生效（旧字段：其它模块/报告还在读它，判定统一走 probe_mode()）
-REAL_MODE = {"on": False}
+REAL_MODE: dict[str, Any] = {"on": False, "source": "tcp"}
 
 # 刷新单条订阅时抽几个节点测延迟；批量更新后最多抽多少个节点做「延迟抽样」
 LAT_REFRESH_SAMPLE = int(os.getenv("LAT_REFRESH_SAMPLE", "6") or 6)
@@ -876,18 +886,56 @@ def probe_mode() -> str:
         return "tcp"
 
 
+def _apply_phone_exit() -> None:
+    """把报告里的「出口」换成执行器实测的真实位置。
+
+    2026-12-02：设备挂着代理时（fake-ip + 境外出口），「你的手机移动网络」
+    这句话会误导用户 —— 他看到的 400~800ms 是绕路绕的，不是国内直连。
+    """
+    try:
+        import cnretest_ext as _CNMOD
+        info = dict(getattr(_CNMOD, "LAST_EXIT", {}) or {})
+        country = str(info.get("country") or "").strip()
+        city = str(info.get("city") or "").strip()
+        isp = str(info.get("isp") or "").strip()
+        ip = str(info.get("ip") or "").strip()
+        if not (country or ip):
+            return
+        place = " ".join(x for x in (country, city) if x)
+        detail = " · ".join(x for x in (place, isp, ip) if x)
+        _SF.SOURCE_LINE["phone"] = f"✅ <i>出口：{html.escape(detail)}（执行器实测）</i>"
+    except Exception:  # noqa: BLE001
+        pass
+
+
 async def run_latency_test(
     nodes: list[dict[str, Any]],
     timeout: float | None = None,
     batch: int | None = None,
 ) -> list[ProbeResult]:
-    """国内真实延迟测试：mihomo 逐节点开 socks 监听，curl 访问国内 generate_204。
+    """延迟测试（2026-11-29 爸爸要求：必须本机真实网络出发）。
 
-    量的是「从这条节点出去、到国内服务端要多久」——每节点采 3 次取最小值
-    （speed_real.latency_probe）。以前打 gstatic 只能反映国际出口质量，且一次
-    握手往返会被当成网速；现在只报延迟，不掺带宽。内核不可用才退回 TCP 连接探测，
-    报告会明示「未做真实出网验证」。
+    优先级：
+      ① 手机侧执行器在线 → 投队列，用手机自己的网络逐节点实测（cnretest_ext）
+      ② 手机离线 → VPS 本地 mihomo 内核（报告明示「VPS 出口」，不冒充国内实测）
+      ③ 内核也没有 → TCP 握手探测（报告明示「未做真实出网验证」）
     """
+    # ── ① 手机真实网络 ──
+    try:
+        import cnretest_ext as _CN
+        _phone = _CN.available() and await _CN.consumer_online()
+        if _phone:
+            res = await _CN.latency_probe(nodes, timeout=timeout or 20.0)
+            if res:
+                REAL_MODE["on"] = any(getattr(r, "ok", False) for r in res)
+                REAL_MODE["source"] = "phone"
+                _SF.REAL_SOURCE = "phone"
+                _apply_phone_exit()
+                return res
+    except Exception as exc:  # noqa: BLE001
+        log.warning("手机侧延迟测试不可用，继续回退: %s", exc)
+
+    # ── ② VPS 本地内核 ──
     if SPR.available():
         try:
             results = await SPR.latency_probe(
@@ -896,10 +944,16 @@ async def run_latency_test(
                 batch=batch,
             )
             REAL_MODE["on"] = any(r.ok for r in results)
+            REAL_MODE["source"] = "vps"
+            _SF.REAL_SOURCE = "vps"
             return results
         except Exception as exc:  # noqa: BLE001
             log.warning("真实延迟测试异常，回退 TCP: %s", exc)
+
+    # ── ③ TCP 握手 ──
     REAL_MODE["on"] = False
+    REAL_MODE["source"] = "tcp"
+    _SF.REAL_SOURCE = "tcp"
     return await probe_nodes(nodes, timeout=timeout or 2.5)
 
 
@@ -987,13 +1041,15 @@ async def auto_refresh_summary(
 ) -> tuple[str, bool]:
     """Refresh one subscription and return a Telegram-ready summary."""
     user_id = int(sub["user_id"])
+    # 2026-12-07：全程用 strip_placeholder_nodes —— 吹雪云把「剩余流量：987.11 GB」
+    # 伪装成普通节点，名字随流量实时变化，会天天被判成「改名」而反复推送。
     old_snapshot = (
         previous_snapshot
         if previous_snapshot is not None
-        else _snapshot(await nodes_for_probe(user_id, sub))
+        else _snapshot(strip_placeholder_nodes(await nodes_for_probe(user_id, sub)))
     )
     refreshed = await refresh_sub(user_id, sub)
-    new_nodes = await nodes_for_probe(user_id, refreshed)
+    new_nodes = strip_placeholder_nodes(await nodes_for_probe(user_id, refreshed))
     added, removed, renamed = diff_snapshots(old_snapshot, _snapshot(new_nodes))
     changed = bool(added or removed or renamed)
     lines = [f"🔄 <b>{html.escape(str(refreshed['name']))}</b> 已自动刷新"]
@@ -1003,11 +1059,11 @@ async def auto_refresh_summary(
         lines.append(f"节点数：{len(new_nodes)}")
     if changed:
         if added:
-            lines.append(f"＋ 新增：{', '.join(added[:8])}")
+            lines.append(f"＋ 新增：{html.escape(', '.join(added[:8]))}")
         if removed:
-            lines.append(f"－ 删除：{', '.join(removed[:8])}")
+            lines.append(f"－ 删除：{html.escape(', '.join(removed[:8]))}")
         if renamed:
-            lines.append(f"✏️ 改名：{', '.join(renamed[:8])}")
+            lines.append(f"✏️ 改名：{html.escape(', '.join(renamed[:8]))}")
     else:
         lines.append("节点没有变化。")
     return "\n".join(lines), changed
@@ -1744,33 +1800,57 @@ def subscription_deletable(sub) -> bool:
     return subscription_health_full(sub)[2]
 
 
-async def sub_nodes_alive(sub, limit: int = 12, timeout: float = 2.5) -> tuple[bool, int]:
-    """存量节点是否还有活口 → (有活口?, 活口数)。
+async def sub_nodes_alive(sub, limit: int = 12, timeout: float = 2.5, *,
+                          budget: int = 48, seconds: float = 20.0) -> tuple[str, int]:
+    """删除前复核：(alive/dead/unknown，确认可连数)。dead 只用于明确的空快照。
 
-    用于「删除疑似失效」前的复核。源站 403/410/token 失效只说明**拉不到新节点**，
-    库里上次抓到的节点可能仍在跑（2026-11-28 实测三条 403/410 订阅各有 12~20 个
-    节点可连）。这种情况下按用户口径保留，不计入失效删除。
+    speed_real 的负结果来自本机 SOCKS → 共享探测目标；即使每个节点都报错，
+    也不能区分节点失效、目标故障或本机内核故障。补查只用来找活口。
     """
     try:
-        nodes = json.loads(sub.get("nodes_json") or "[]")
-    except Exception:  # noqa: BLE001
-        nodes = []
+        nodes = json.loads(sub.get("nodes_json"))
+    except (TypeError, ValueError):
+        return "unknown", 0
+    if not isinstance(nodes, list) or not all(isinstance(n, dict) for n in nodes):
+        return "unknown", 0
     if not nodes:
-        return False, 0
-    k = max(1, int(limit))
-    if len(nodes) <= k:
-        sample = list(nodes)
-    else:
-        # 等距抽样：大订阅开头可能整段都死（实测 108 节点的订阅前 8 个全超时，
-        # 扩样到 24 个仍有 5 个可连），不能只看前 limit 个。
-        step = len(nodes) / k
-        sample = [nodes[int(i * step)] for i in range(k)]
-    try:
-        results = await SPR.latency_probe(sample, timeout=timeout, batch=8, samples=1)
-    except Exception:  # noqa: BLE001
-        return False, 0
-    ok = [x for x in results if getattr(x, "ok", False) and getattr(x, "latency_ms", None)]
-    return bool(ok), len(ok)
+        return "dead", 0
+    if limit < 1 or budget < 1 or seconds <= 0:
+        return "unknown", 0
+
+    k = min(len(nodes), limit, budget)
+    first = [i * (len(nodes) - 1) // max(1, k - 1) for i in range(k)]
+    used = set(first)
+    # 补查未抽中的节点，分批提前结束；不为大订阅生成无界任务。
+    from itertools import islice
+    remaining = (i for i in range(len(nodes)) if i not in used)
+    deadline = asyncio.get_running_loop().time() + seconds
+    indices = first
+    tested = 0
+    while indices:
+        left = deadline - asyncio.get_running_loop().time()
+        if left <= 0:
+            break
+        try:
+            results = await asyncio.wait_for(SPR.latency_probe(
+                [nodes[i] for i in indices], timeout=timeout, batch=8, samples=1,
+            ), left)
+            alive = sum(r.ok is True and isinstance(r.latency_ms, (int, float))
+                        and not isinstance(r.latency_ms, bool) and 0 <= r.latency_ms < float('inf')
+                        and not r.error for r in results)
+            if alive:
+                return "alive", alive
+            # 空/缺项或服务故障：没有可靠测量，停止消耗补查预算。
+            if len(results) != len(indices) or any(
+                r.error not in {"连接超时", "连接被拒绝", "域名解析失败", "TLS 握手失败",
+                                "服务端空响应", "无响应"} for r in results
+            ):
+                break
+        except Exception:  # 探测异常、预算超时、结果结构损坏均保留
+            break
+        tested += len(indices)
+        indices = list(islice(remaining, min(8, budget - tested)))
+    return "unknown", 0
 def subscription_health_stats(groups):
     labels = [('valid','正常'),('temporary','暂时失败'),('suspect','疑似失效'),('drained','耗尽'),('expired','过期'),('unknown','待检查')]
     return ' | '.join(f'{label}:{len(groups[key])}' for key, label in labels)
@@ -1808,7 +1888,7 @@ async def run_update_all(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         return "\n".join(out) or "(无)"
     files = [
         ("valid_subs.txt", f"正常订阅 ({len(valid)})\n{_fmt_rows(valid)}"),
-        ("failed_subs.txt", f"异常订阅（疑似失效/暂时失败/待检查，共 {len(failed) + len(groups['temporary']) + len(groups['unknown'])} 条）\n{_fmt_rows(failed + groups['temporary'] + groups['unknown'])}"),
+        ("failed_subs.txt", f"异常订阅（疑似失效/暂时失败/待检查，共 {len(failed) + len(groups['temporary']) + len(groups['unknown'])} 条）\n{_fmt_rows(failed + groups['temporary'] + groups['unknown']) or '(无)'}"),
         ("update_report.txt", subscription_health_stats(groups) + "\n" + subscription_review_text(subs, failed + groups['temporary'] + groups['unknown'])),
     ]
     for name, content in files:
@@ -1854,7 +1934,9 @@ async def run_update_all(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             InlineKeyboardButton("🏠 主菜单", callback_data="list:home"),
         ],
     ])
-    detail = failed_detail_lines(subs, subs_after, order=subs) if n_del else ""
+    # 2026-12-05 修：原来传 subs_after（全部刷新过的订阅），标题就成了「疑似失效订阅 N 条」= 订阅总数。
+    # 只列确认可删的那几条，编号仍按列表页顺序。
+    detail = failed_detail_lines(subs, deletable, order=subs) if n_del else ""
     if n_del:
         tail = (f"{detail}\n\n是否从订阅列表中删除这 {n_del} 条？" if detail
                 else f"检测到 {n_del} 条失效/耗尽/过期订阅，是否从订阅列表中删除？")
@@ -2003,6 +2085,32 @@ async def cmd_delete_match(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     if purged:
         msg += f"\n🧹 同时清理 {purged} 条指向它们的失效短链。"
     await update.effective_message.reply_text(msg, reply_markup=MAIN_KB)
+async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/cancel：显式退出任意等待输入状态。
+
+    2026-12-01：原来只有 handle_text 里一句 `text.lower() in ("取消","/cancel",...)`，
+    而那条 MessageHandler 是 `filters.TEXT & ~filters.COMMAND` —— 带斜杠的 /cancel
+    永远进不去，用户按提示发 /cancel 会被静默忽略，接着发的下一句被当成上一个
+    状态机的输入（qa_flows: cancel_slash 复现：重命名被写成 stale-input）。
+    这里补上命令入口，让斜杠形式和「取消」两个字走同一条清理路径。
+    """
+    if await deny(update):
+        return
+    ud = context.user_data
+    pending = take_await(ud) if ud is not None else None
+    if ud is not None:
+        clear_await(ud)
+        # 多步向导残留的临时键一并清掉，避免下次进入向导时继承上次的半截数据。
+        for key in ("rule_sub_id", "editurl_sub_id", "editurl_page", "token_sub_id",
+                    "delnode_sub_id", "pshare_sub_id", "short_sub_id", "rename_sub_id",
+                    "sort_mode_pending"):
+            ud.pop(key, None)
+    if pending:
+        await update.effective_message.reply_text("已取消当前操作。", reply_markup=MAIN_KB)
+    else:
+        await update.effective_message.reply_text("当前没有待取消的操作。", reply_markup=MAIN_KB)
+
+
 async def cmd_inline_sort(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if await deny(update):
         return
@@ -3252,10 +3360,12 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         context.user_data.pop("await", None)
         state = None
     if text.lower() in ("取消", "/cancel", "cancel", "退出"):
-        if state and context.user_data is not None:
-            context.user_data.pop("await", None)
-            await update.effective_message.reply_text("已取消当前操作。", reply_markup=MAIN_KB)
-            return
+        # 斜杠形式由 CommandHandler("cancel", cmd_cancel) 接管，这里只处理纯文本「取消」；
+        # 两种入口共用同一套清理动作，回复文案保持一致（qa_flows 两条用例都断言「已取消」）。
+        if context.user_data is not None:
+            clear_await(context.user_data)
+        await update.effective_message.reply_text("已取消当前操作。", reply_markup=MAIN_KB)
+        return
     # ── 换订阅链接状态机（2026-11-09）─────────────────
     # 原地替换 url：访问令牌、名称锁、手动流量/到期、规则、短链、编号全部保留。
     # 先验证新链接能解析出真实节点，失败时原链接与所有设定都不动。
@@ -3528,6 +3638,11 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             )
             return
         context.user_data["sort_mode"] = mode
+        # 2026-12-01：cmd_inline_sort 的带参分支早已落库，这条交互分支漏了 ——
+        # 用户点 /i 再回一句「名称」会看到「已切换」，但 render_list 读的是 DB，
+        # 列表排序一动不动（qa_flows: inline_sort 复现：DB 仍是「默认」）。
+        with suppress(Exception):
+            await store.set_feature_setting(user_id, "sort_mode", mode)
         await update.effective_message.reply_text(f"✅ 内联排序已切换为：{mode}", reply_markup=MAIN_KB)
         return
     # ── 规则配置状态机 ─────────────────────────────
@@ -6077,9 +6192,23 @@ async def on_chosen_inline_result(update: Update, context: ContextTypes.DEFAULT_
 # ☰ 菜单里展示的命令。Telegram 只接受 ^[a-z0-9_]{1,32}$ 的命令名，
 # 描述上限 256 字符。
 BOT_COMMANDS: list[tuple[str, str]] = [
+    ("start", "开始使用 / 主菜单"),
     ("list", "订阅列表：流量进度与到期时间"),
-    ("expire", "订阅到期：临期与已过期"),
+    ("soon", "查看临期订阅（同 /expire）"),
+    ("agg", "聚合订阅链接（同 /export）"),
+    ("refresh", "刷新订阅：/refresh 编号 或 /refresh all"),
     ("nodes", "节点查询：按关键词搜索全部节点"),
+    ("ad", "去广告：lite 精简 / full 全量 / off 关闭"),
+    ("lock", "订阅防盗用（UA/IP 绑定）"),
+    ("auth", "授权管理：批准/拒绝使用申请（管理员）"),
+    ("undo", "撤销最近一次删除"),
+    ("route", "分流规则：on 开启 / off 关闭"),
+    ("formats", "查看全部可用格式（按系统分类）"),
+    ("speed", "订阅节点国内真实延迟测试"),
+    ("token", "重置订阅访问令牌：让旧链接立即失效"),
+    ("rule", "管理订阅过滤、重命名和排序规则"),
+    ("help", "查看完整帮助"),
+    ("expire", "订阅到期：临期与已过期"),
     ("export", "导出全部订阅的聚合链接"),
     ("short", "把长链接转成短链"),
     ("s", "按关键词搜索订阅"),
@@ -6088,39 +6217,25 @@ BOT_COMMANDS: list[tuple[str, str]] = [
     ("d", "按关键词或链接删除订阅"),
     ("i", "切换内联结果排序方式"),
     ("ai", "批量测试 OpenAI 兼容 API 可用性"),
-    ("rule", "管理订阅过滤、重命名和排序规则"),
     ("ping", "国内真实延迟测试（国内目标，同 /speed）"),
     ("auto", "配置自动刷新和变化提醒"),
-    ("token", "重置订阅访问令牌：让旧链接立即失效"),
     ("collect", "单节点合集：一键取聚合链接"),
-    ("ad", "去广告：lite 精简 / full 全量 / off 关闭"),
-    ("route", "分流规则：on 开启 / off 关闭"),
     ("anytls", "anytls 兼容：keep 保留 / hide 隐藏（旧内核）"),
-    ("formats", "查看全部可用格式（按系统分类）"),
-    ("auth", "授权管理：批准/拒绝使用申请（管理员）"),
     ("temp", "查看/清空临时节点"),
     ("path", "路径关键词 → 配置名称对应"),
     ("renumber", "重排订阅编号"),
     ("share", "按编号/关键词取单个订阅链接"),
     ("sort", "切换订阅列表排序：默认/流量/到期/名称"),
-    ("refresh", "刷新订阅：/refresh 编号 或 /refresh all"),
     ("rename", "重命名订阅：/rename 编号 新名称"),
     ("del", "删除单个订阅（30 天内可撤销）"),
-    ("undo", "撤销最近一次删除"),
     ("merge", "把小订阅节点并入单节点合集"),
     ("menu", "回到主菜单"),
-    ("soon", "查看临期订阅（同 /expire）"),
-    ("speed", "订阅节点国内真实延迟测试"),
     ("panel", "查看 Web 面板地址"),
-    ("help", "查看完整帮助"),
-    ("agg", "聚合订阅链接（同 /export）"),
     ("find", "搜索订阅（名称/链接关键词，同 /s）"),
-    ("lock", "订阅防盗用（UA/IP 绑定）"),
     ("probe", "查入口/出口（直连/中转/CDN，同 /exit）"),
     ("pshare", "私密分享：限次领取的订阅链接"),
     ("delnode", "移除合集内节点：/delnode 编号"),
     ("deadnodes", "失效节点清单：逐节点列出测不通的"),
-    ("start", "开始使用 / 主菜单"),
 ]
 def check_command_table(app: Application) -> list[str]:
     """☰ 菜单（BOT_COMMANDS）里的每条命令都必须有 handler，否则就是死命令。
@@ -6259,7 +6374,9 @@ async def auto_refresh_loop(app: Application) -> None:
                         sub_id,
                         checked_at,
                         json.dumps(
-                            _snapshot(await nodes_for_probe(user_id, latest)),
+                            _snapshot(strip_placeholder_nodes(
+                                await nodes_for_probe(user_id, latest)
+                            )),
                             ensure_ascii=False,
                         ),
                         latest.get("last_error"),
@@ -6270,19 +6387,41 @@ async def auto_refresh_loop(app: Application) -> None:
                         f"自动刷新失败：{html.escape(str(exc)[:140])}"
                     )
                     changed = True
+                    streak = int(row.get("fail_streak") or 0) + 1
+                    if streak < REFRESH_RETRY_MAX_STREAK:
+                        _REFRESH_RETRY_AT[sub_id] = time.time() + REFRESH_RETRY_DELAY
                     await store.mark_subscription_checked(
                         sub_id,
                         int(time.time()),
                         None,
                         str(exc)[:200],
                     )
+                # 2026-12-07：上次因限流失败、到点了 -> 把 last_checked_at 拉回去让它马上重跑
+                if sub_id in _REFRESH_RETRY_AT:
+                    if time.time() >= _REFRESH_RETRY_AT.pop(sub_id):
+                        try:
+                            await store.mark_subscription_checked(
+                                sub_id,
+                                int(time.time()) - int(row.get("interval_minutes") or 60) * 60,
+                                row.get("last_snapshot"),
+                                row.get("last_error"),
+                            )
+                            log.info("自动刷新重试已排入 sub_id=%s", sub_id)
+                        except Exception:  # noqa: BLE001
+                            pass
                 if changed and int(row.get("notify_changes", 1)):
-                    with suppress(Exception):
+                    try:
                         await app.bot.send_message(
                             chat_id=user_id,
                             text=summary,
                             parse_mode=ParseMode.HTML,
                             disable_web_page_preview=True,
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        log.warning(
+                            "自动刷新通知失败 sub_id=%s error_type=%s",
+                            sub_id,
+                            type(exc).__name__,
                         )
         except asyncio.CancelledError:
             raise
@@ -6428,6 +6567,8 @@ def build_app() -> Application:
     app.add_handler(CommandHandler("rule", cmd_rule))
     app.add_handler(CommandHandler("ping", cmd_ping))
     app.add_handler(CommandHandler("exit", cmd_exit))
+    # 2026-12-01：/cancel 之前没有 handler，斜杠形式被 ~filters.COMMAND 挡在 handle_text 外。
+    app.add_handler(CommandHandler("cancel", cmd_cancel))
     # 2026-11-27：☰ 里的历史别名，之前只有菜单项没有 handler（点了没反应）
     app.add_handler(CommandHandler("agg", cmd_export))
     app.add_handler(CommandHandler("find", cmd_search))

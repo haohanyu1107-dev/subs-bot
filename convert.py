@@ -239,15 +239,42 @@ def decode_maybe_base64(text: str) -> str:
     return text
 
 
+# ── 2026-11-29：节点链接提取改为全文扫描 ─────────────────────────────
+# 旧实现 PROTO_RE.match(line) 锚定行首，用户按「① vless://… / ② ss://…」
+# 这种带编号的写法发过来时 100% 匹配失败，整条消息被回「未识别内容」；
+# 一行贴多条时也只会 append 整行导致下游解析失败。
+# PROTO_FIND_RE 去掉 ^ 锚，配合 finditer 全文抠链接。
+PROTO_FIND_RE = re.compile(
+    r"(?<![A-Za-z0-9+.\-])"
+    r"(?:ss|ssr|vmess|vless|trojan|hysteria2?|hy2|tuic|snell|wireguard|anytls|socks5(?:-tls)?)://\S+",
+    re.I,
+)
+
+# 聊天里粘过来常带的尾部标点/括号，提取后剥掉
+_LINK_TAIL_JUNK = "。，、；：）】》」』,.;:)]}>'\"`·…"
+
+
 def extract_share_links(text: str) -> list[str]:
     links: list[str] = []
+    seen: set[str] = set()
+
+    def _push(u: str) -> None:
+        u = u.strip().rstrip(_LINK_TAIL_JUNK)
+        if u and u not in seen and PROTO_RE.match(u):
+            seen.add(u)
+            links.append(u)
+
     for line in text.splitlines():
         line = line.strip()
         if not line:
             continue
-        if PROTO_RE.match(line):
-            links.append(line)
+        # ① 全文抠链接：容忍「① 」编号前缀、markdown 包裹、一行多条
+        found = PROTO_FIND_RE.findall(line)
+        if found:
+            for u in found:
+                _push(u)
             continue
+        # ② 整行当 base64（整份订阅内容）
         raw = _b64decode(line)
         if raw:
             try:
@@ -255,9 +282,8 @@ def extract_share_links(text: str) -> list[str]:
             except Exception:
                 continue
             for sub in decoded.splitlines():
-                sub = sub.strip()
-                if PROTO_RE.match(sub):
-                    links.append(sub)
+                for u in PROTO_FIND_RE.findall(sub.strip()):
+                    _push(u)
     return links
 
 
@@ -1511,7 +1537,11 @@ async def _fetch_with_ua_rotation(url: str, timeout: int,
             # 继续轮询找「至少含 1 个真实节点」的响应；全占位时最后兜底用候选。
             real = [n for n in nodes if not _is_placeholder_node(n)]
             if real:
-                return nodes, meta, err
+                # 2026-12-07 只留真实节点，把「剩余流量：987.11 GB」这类伪装成节点的
+                # 流量信息条剔除掉。它们名字随流量实时变化，会让每次刷新的差异比对
+                # 都判成「改名」→ 每小时无脑推送一条通知（吹雪云实测）。
+                # 流量/到期仍由 apply_flow_hints 从正文解析进 meta，信息不丢。
+                return real, meta, err
             if ph_candidate is None:
                 ph_candidate = (nodes, meta, err)
             continue
@@ -2942,6 +2972,36 @@ def detect_target_format(user_agent: str, requested: str = "") -> str:
     if any(token in ua for token in ("clash", "mihomo", "flclash", "stash", "bettbox", "karing")):
         return "clash"
     return "clash"
+
+
+_INFO_NODE_NAME_RE = re.compile(
+    r"下载次数|重新领取|请续费|已到期|已过期|流量.{0,8}(用完|用尽)|用完|用尽|请购买|已失效"
+    r"|设备数|超限|维护中|停机|公告|距离下次重置|剩余流量[：:｜|]|到期[：:]|官网[：:]",
+    re.I,
+)
+
+
+def _is_info_node(n: dict[str, Any]) -> bool:
+    """节点是否为占位/信息条（不承载真实流量）。server 是回环地址也算。
+
+    与 _is_placeholder_node 同一口径，但不依赖它，方便单测只抽这一个函数。
+    """
+    sv = str((n or {}).get("server") or "").strip().lower()
+    if sv in ("127.0.0.1", "0.0.0.0", "localhost", "::1", "::"):
+        return True
+    name = str((n or {}).get("name") or "")
+    return bool(_INFO_NODE_NAME_RE.search(name))
+
+
+def strip_placeholder_nodes(nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """2026-12-07：剔除占位/信息类节点；只剩占位时原样返回（保持全占位可诊断）。
+
+    自动刷新的差异比对必须用它 —— 否则吹雪云那种写成
+    ``name: 剩余流量：987.11 GB`` 的信息条，名字随流量实时变化，会被判成
+    renamed，导致每次刷新都推送一条「✏️ 改名」通知。
+    """
+    real = [n for n in nodes if not _is_info_node(n)]
+    return real if real else list(nodes)
 
 
 def apply_rules_to_nodes(
