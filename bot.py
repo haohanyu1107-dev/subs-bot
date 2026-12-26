@@ -131,6 +131,7 @@ import subs_route as SR  # 开关面板组（2026-11-27 切出）
 from subs_route import anytls_panel_text  # noqa: F401
 import subs_guard as SG  # 守卫/回收站组（2026-11-27 切出）
 import subs_admin as SAD  # 规则/更新/聚合组（2026-11-27 切出）
+import subs_unify as UNIFY  # 2026-12-18：节点名统一（🇭🇰 香港 DMIT 01）
 from db import Store, nodes_of
 import adblock_ext as AB
 import routing_ext as RT
@@ -575,6 +576,8 @@ ERROR_EVIDENCE_LABELS = {
     "account_disabled": "源站明确返回：账号已被停用",
     "cf_challenge": "源站返回 Cloudflare 人机验证（换 UA 或稍后可恢复）",
     "waf_blocked": "源站 WAF 拒绝访问（IP 或地区限制，可能临时）",
+    "rate_limited": "源站限流：订阅拉取已暂停（到点自动恢复）",
+    "dc_blocked": "源站禁止云服务器 IP 拉取订阅（当前网络不允许拉取订阅，需换出口）",
 }
 def error_evidence_label(kind: str) -> str:
     """证据标签 → 中文结论；未知标签返回空串，绝不把原始标签拼进消息。"""
@@ -606,6 +609,13 @@ def _hints_of(meta: dict[str, Any], old: str = "") -> str:
     if str(meta.get("_error_evidence") or ""):
         base["error_evidence"] = str(meta["_error_evidence"])
         base["error_evidence_at"] = int(meta.get("_error_evidence_at") or time.time())
+    # 2026-12-24：限流解锁时刻（unix 秒）——健康文案据此显示「HH:MM:SS 后恢复」。
+    # 本次没带解锁时刻（已成功/非 429 失败）就清掉旧值，避免一直挂着过期的恢复时间。
+    _rl_until = int(meta.get("_rate_limit_until") or 0)
+    if _rl_until > 0:
+        base["rate_limit_until"] = _rl_until
+    else:
+        base.pop("rate_limit_until", None)
     base.update(picked)
     return json.dumps(base, ensure_ascii=False) if base else ""
 # 2026-10-30 详情页「直接读」限流：同一订阅 60 秒内只现场重读一次
@@ -710,11 +720,31 @@ async def refresh_sub(user_id: int, sub: dict[str, Any], rename: bool = False,
     return await asyncio.shield(task)
 
 
+def _bj_hms(ts: int) -> str:
+    """unix 秒 → 北京时间 HH:MM:SS（VPS 时区是 UTC，不能直接用 localtime）。"""
+    return time.strftime('%H:%M:%S', time.gmtime(int(ts) + 8 * 3600))
+
+def _add_err_text(error: str | None, meta: dict[str, Any] | None) -> str:
+    """添加失败时给用户看的错误文案：429 + Retry-After 就把解锁时刻写出来。"""
+    msg = str(error or "未解析到可用节点")
+    until = int((meta or {}).get("_rate_limit_until") or 0)
+    if until > time.time():
+        left = int(until - time.time())
+        at = _bj_hms(until)
+        return (f"HTTP 429 源站限流，拉取已暂停：北京时间 {at} 后可重试"
+                f"（还有 {(left + 59) // 60} 分钟）；已导入的节点配置仍可用")
+    return msg
+
 async def add_verified_subscription(user_id: int, name: str, url: str, *, name_locked: bool = False) -> tuple[dict[str, Any] | None, str | None]:
     result = await fetch_subscription(url)
     nodes, _meta, error = result
     if error or not nodes:
-        return None, error or "未解析到可用节点"
+        return None, _add_err_text(error, _meta)
+    # 2026-12-18：统一命名要带服务商 → 入库前查一遍 ASN（失败不影响添加）
+    try:
+        await UNIFY.warm_providers(nodes)
+    except Exception:
+        pass
     sub = await store.add_sub(user_id, name, url)
     if name_locked:
         sub = await store.update_sub(user_id, int(sub["id"]), name_locked=1) or sub
@@ -726,7 +756,13 @@ async def nodes_with_rules(user_id: int, sub: dict[str, Any]) -> list[dict[str, 
     if not stored:
         stored = await _rescue_nodes(user_id, sub)
     rules = await store.list_subscription_rules(user_id, int(sub["id"]))
-    return apply_rules_to_nodes(stored, rules)
+    nodes = apply_rules_to_nodes(stored, rules)
+    # 2026-12-18：节点名统一（🇭🇰 香港 DMIT 01）—— 详情 / 导出 / 延迟测试同一套名字
+    try:
+        nodes = UNIFY.unify_node_names(nodes)
+    except Exception:
+        pass
+    return nodes
 async def _rescue_nodes(user_id: int, sub: dict[str, Any]) -> list[dict[str, Any]]:
     """nodes_json 为空时的救援：拉一次自己的配置再解析。拿不到就返回空列表，不抛错。"""
     sub_id = int(sub["id"])
@@ -1750,6 +1786,12 @@ def subscription_health_full(sub) -> tuple[str, str, bool]:
         if status == 451:
             return 'suspect', 'HTTP 451：因合规原因不可用' + since, False
         if status == 429:
+            # 2026-12-24：源站 429 带 Retry-After 时给出确切解锁时刻（hints_json 存着）
+            _rl_until = int(_hints_map(sub).get("rate_limit_until") or 0)
+            if _rl_until > time.time():
+                _rl_left = int(_rl_until - time.time())
+                _rl_at = _bj_hms(_rl_until)
+                return 'temporary', f'HTTP 429：源站限流，{_rl_at} 后自动恢复（还有 {(_rl_left + 59) // 60} 分钟）' + since, False
             return 'temporary', 'HTTP 429：被限流，稍后自动恢复' + since, False
         if status >= 500:
             # 2026-10-30：5xx 是 CDN/源站层故障，缓存里的节点往往还能用，说清楚别让人以为订阅废了
@@ -1851,6 +1893,43 @@ async def sub_nodes_alive(sub, limit: int = 12, timeout: float = 2.5, *,
         tested += len(indices)
         indices = list(islice(remaining, min(8, budget - tested)))
     return "unknown", 0
+async def sub_alive_ids(subs, seconds: float = 18.0, budget: float = 200.0) -> set:
+    """2026-12-25：拉取失败但「存量节点还有能连的」订阅 → 不用管（不进检查清单）。
+
+    爸爸原话：「订阅里面有节点是活的就不用管」。
+    用 sub_nodes_alive 抽样实测（与删除前复核同一把尺）；只挑确认 alive 的 id，
+    探测不确定 / 超时一律不算（宁可多报一条，也别漏掉真失效）。
+    实测：一条订阅的首轮抽样（12 个节点）约 10s，seconds 必须 ≥15 才够两轮；
+    并发 3、整体预算 200s，周报在后台跑，多等一两分钟没关系。
+    """
+    ids: set = set()
+    cand = [s for s in (subs or []) if s]
+    if not cand:
+        return ids
+    sem = asyncio.Semaphore(3)
+    deadline = time.monotonic() + budget
+
+    async def _one(sub):
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return None
+        async with sem:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return None
+            try:
+                state, _n = await asyncio.wait_for(
+                    sub_nodes_alive(sub, seconds=min(seconds, left)),
+                    timeout=min(seconds, left) + 10,
+                )
+            except Exception:  # noqa: BLE001
+                return None
+            return int(sub.get("id") or 0) if state == "alive" else None
+
+    for sid in await asyncio.gather(*(_one(s) for s in cand), return_exceptions=True):
+        if isinstance(sid, int) and sid:
+            ids.add(sid)
+    return ids
 def subscription_health_stats(groups):
     labels = [('valid','正常'),('temporary','暂时失败'),('suspect','疑似失效'),('drained','耗尽'),('expired','过期'),('unknown','待检查')]
     return ' | '.join(f'{label}:{len(groups[key])}' for key, label in labels)
@@ -1877,9 +1956,15 @@ async def run_update_all(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         subs_after.append(updated)
     valid, drained, expired, failed = (groups[k] for k in ('valid','drained','expired','suspect'))
     stats = subscription_health_stats(groups)
-    review = subscription_review_text(subs, groups['temporary'] + groups['unknown'])
+    # 2026-12-25：拉取失败但存量节点还有能连的 → 不用管（不进待检查 / 疑似失效 / 可删除清单）
+    _alive_ids = await sub_alive_ids(groups['temporary'] + groups['unknown'] + failed + drained + expired)
+    def _keep_alive_check(s):
+        return int(s.get("id") or 0) not in _alive_ids
+    review = subscription_review_text(subs, [s for s in groups['temporary'] + groups['unknown'] if _keep_alive_check(s)])
     if review:
         stats += '\n\n⚠️ 暂时失败 / 待检查（不自动删除）\n' + review
+    if _alive_ids:
+        stats += f'\n\n<i>另有 {len(_alive_ids)} 条拉取失败，但存量节点仍可连接，已忽略（不用管）。</i>'
     # 生成结果文件
     def _fmt_rows(rows: list[dict[str, Any]]) -> str:
         out = []
@@ -1895,8 +1980,9 @@ async def run_update_all(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         doc = InputFile(content.encode("utf-8"), filename=name)
         await context.bot.send_document(chat_id=user_id, document=doc)
     # SB-28：只把确认失效的列为可删；疑似失效只提示，与 upd:delfailed 实际删除的范围一致
-    deletable = [s for s in subs_after if subscription_deletable(s)]
-    pending = [s for s in failed + drained + expired if not subscription_deletable(s)]
+    # 2026-12-25：存量节点还能连的不算可删（不用管）—— 与 upd:delfailed 的删除前复核同口径
+    deletable = [s for s in subs_after if subscription_deletable(s) and _keep_alive_check(s)]
+    pending = [s for s in failed + drained + expired if not subscription_deletable(s) and _keep_alive_check(s)]
     if pending:
         stats += "\n\n❔ 疑似失效 / 刚过期（需人工确认，不进一键删除）\n" + subscription_review_text(subs, pending)
     # 2026-11-28：更新不是只把节点抄下来 —— 顺手对正常订阅抽样跑一次国内真实延迟测试，
@@ -2982,6 +3068,7 @@ async def add_nodes_to_collect(user_id: int, links: list[str]) -> tuple[int, int
             parsed["share"] = row["url"]
         seen.add(node_identity(parsed))
     added = skipped = 0
+    _new_nodes: list[dict[str, Any]] = []
     for link in links:
         parsed = parse_share_link(link)
         if not parsed:
@@ -2996,8 +3083,15 @@ async def add_nodes_to_collect(user_id: int, links: list[str]) -> tuple[int, int
         name = parsed.get("name") or node_name_from_url(link)
         if await store.add_temp(user_id, link, name):
             added += 1
+            _new_nodes.append(parsed)
         else:
             skipped += 1
+    # 2026-12-20：新加入的合集节点立刻查服务商（ip-api），统一命名时才有服务商/国家
+    if _new_nodes:
+        try:
+            await UNIFY.warm_providers(_new_nodes)
+        except Exception:
+            pass
     return added, skipped
 async def collect_nodes(user_id: int) -> list[dict[str, Any]]:
     """把临时节点解析成统一格式的节点列表。"""
@@ -3015,7 +3109,8 @@ async def collect_nodes(user_id: int) -> list[dict[str, Any]]:
             if t.get("name"):
                 parsed["name"] = t["name"]
         out.append(parsed)
-    return dedup_nodes(out)
+    # 2026-12-20：合集节点同样统一命名（🇭🇰 香港 DMIT 01 …），与订阅/聚合同一套规则
+    return UNIFY.renumber_node_names(dedup_nodes(out))
 # ── 合集延迟测试支持 ─────────────────────────────────────────
 # 合集的节点存在 temp_nodes 表，nodes_json 恒为空；直接走 nodes_with_rules
 # 会得到 0 个节点（实测「合集测速看不到节点」）。这里统一取节点入口。
@@ -3178,6 +3273,9 @@ async def http_collect(request: web.Request) -> web.Response:
     kind = normalize_format(detect_target_format(request.headers.get("User-Agent", ""), raw_kind))
     nodes = await collect_nodes(user_id)
     nodes = filter_anytls(nodes, await anytls_mode_of(user_id))
+    # 2026-12-20：ninja 类型先剔除，去 anytls 后整表重编号，避免某地区编号出现缺口
+    nodes = [n for n in nodes if str(n.get("type", "")).lower() not in _CLASH_DROP_TYPES]
+    nodes = UNIFY.renumber_node_names(nodes)
     if not nodes:
         # 合集为空：明确说明而不是丢一个空响应（客户端会显示成「配置损坏」）
         return web.Response(
@@ -3823,6 +3921,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         rejected = []
         existing_subs = await store.list_subs(user_id, with_nodes=False)
         existing_url_map = {s["url"].rstrip("/"): s for s in existing_subs}
+        single_sub = None
         for url in urls:
             clean_url = url.rstrip("/")
             if clean_url in existing_url_map:
@@ -3832,6 +3931,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                     rejected.append(f"{refreshed['name']}：更新失败，已保留旧数据（{refreshed['last_error']}）")
                 else:
                     updated_list.append(f"{refreshed['name']} ({len(nodes_of(refreshed))} 节点)")
+                    single_sub = refreshed
             else:
                 name = await next_pls_name(user_id)
                 sub, error = await add_verified_subscription(user_id, name, url)
@@ -3840,6 +3940,21 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                     continue
                 existing_url_map[clean_url] = sub
                 added.append(f"{sub['name']} ({len(nodes_of(sub))} 节点)")
+                single_sub = sub
+        # 2026-12-18：只发了一条订阅链接 → 直接回「节点订阅库」样式详情卡片（不发文字汇总）
+        if len(urls) == 1 and single_sub is not None and not rejected:
+            try:
+                subs_now = await store.list_subs(user_id)
+                idx_now = next((i for i, s in enumerate(subs_now, 1) if int(s["id"]) == int(single_sub["id"])), 1)
+                nodes_now = await nodes_with_rules(user_id, single_sub)
+                await update.effective_message.reply_html(
+                    detail_text(single_sub, idx_now, nodes_now),
+                    reply_markup=detail_keyboard(int(single_sub["id"]), 0, len(nodes_now)),
+                    disable_web_page_preview=True,
+                )
+                return
+            except Exception:
+                log.exception("single-link detail reply failed")
         msg_lines = []
         if added:
             msg_lines.append("✅ 已添加新增订阅:\n" + "\n".join(added))
@@ -5284,6 +5399,31 @@ _ENGINE_TMP_PREFIX = "__pyengine"
 def _engine_temp_name(kind: str) -> str:
     # Sub-Store sub name 只允许字母/数字/-_，时间戳保证并发不撞名
     return f"{_ENGINE_TMP_PREFIX}{int(time.time()*1000)}{kind}"[:48]
+def _clash_proxy_count(body: str) -> int:
+    """Count entries in the `proxies:` section of a Clash YAML body.
+
+    2026-12-26: Sub-Store 的 ClashMeta 输出会静默丢掉它不认的节点
+    （anytls + reality-opts），正文条数少于节点数 -> 渲染后按正文实数校验，
+    少了就返回 None 让调用方回退本地 to_clash（本地渲染保留 anytls）。
+    """
+    n = 0
+    in_proxies = False
+    for ln in body.splitlines():
+        s = ln.strip()
+        if not in_proxies:
+            if s == "proxies:" or s.startswith("proxies: "):
+                in_proxies = True
+            continue
+        if not s or s.startswith("#"):
+            continue
+        if not ln[:1].isspace() and not s.startswith("-"):
+            break
+        indent = len(ln) - len(ln.lstrip())
+        if indent <= 2 and (s.startswith("- {") or s.startswith("- name:") or s.startswith("- type:")):
+            n += 1
+    return n
+
+
 async def render_via_engine(nodes: list[dict[str, Any]], kind: str, self_url: str = "") -> str | None:
     """Try to render `nodes` with the local Sub-Store engine.
     Returns the rendered body on success, or None when the engine is
@@ -5330,6 +5470,14 @@ async def render_via_engine(nodes: list[dict[str, Any]], kind: str, self_url: st
                     body = await resp.text(errors="replace")
                     if not body or not body.strip():
                         return None
+                    if k == "clash":
+                        _cnt = _clash_proxy_count(body)
+                        if _cnt != len(uris):
+                            log.warning(
+                                "engine: clash proxy count mismatch (engine=%d uris=%d), fallback local render",
+                                _cnt, len(uris),
+                            )
+                            return None
             finally:
                 # 3) finally 必删临时 sub，防 /api/subs 堆积（删除失败只打日志）
                 with suppress(Exception):
@@ -5418,24 +5566,18 @@ async def mapped_nodes_for_user(user_id: int) -> list[dict[str, Any]]:
     nodes: list[dict[str, Any]] = []
     for sub in await store.list_subs(user_id):
         nodes.extend(apply_path_maps(await nodes_with_rules(user_id, sub), maps))
-    for t in await store.list_temp(user_id):
-        # ⚠️ 临时节点也必须解析成与订阅节点同构的结构，否则：
-        #    base64 能输出（直接给 share 链接），但 clash/singbox 等配置类格式
-        #    会因为缺 server/port 而被 sanitize_nodes 丢弃 —— 同一个合集，
-        #    在 /collect/ 里能导出、在 /agg/ 里却少几个节点。
-        parsed = parse_share_link(t["url"])
-        if not parsed:
-            parsed = {"name": t["name"], "type": "unknown", "share": t["url"]}
-        else:
-            parsed = dict(parsed)
-            if not parsed.get("share"):
-                parsed["share"] = t["url"]
-            if t.get("name"):
-                parsed["name"] = t["name"]
-        nodes.append(parsed)
-    # 按连接身份去重，并保证名称唯一 —— Clash Meta 遇到同名节点会直接拒绝加载
+    # ⚠️ 临时节点也必须解析成与订阅节点同构的结构，否则：
+    #    base64 能输出（直接给 share 链接），但 clash/singbox 等配置类格式
+    #    会因为缺 server/port 而被 sanitize_nodes 丢弃 —— 同一个合集，
+    #    在 /collect/ 里能导出、在 /agg/ 里却少几个节点。
+    # 2026-12-20：临时节点统一走 collect_nodes（与 /collect/ 同一套解析 + 统一命名）。
+    nodes.extend(await collect_nodes(user_id))
+    # 按连接身份去重，再对整张表做全局重编号（同一地区跨订阅连续 01、02…，
+    # 不再出现「🇯🇵 日本 AWS 01 (2)」后缀），最后兜底保证名称唯一 ——
+    # Clash Meta 遇到同名节点会直接拒绝加载整份聚合配置
     # （实测「proxy 🇯🇵 日本 Oracle 01 is the duplicate name」导致整份聚合配置失效）
     nodes = dedup_nodes(nodes)
+    nodes = UNIFY.renumber_node_names(nodes)
     return dedup_names(nodes)
 def sub_meta_headers(sub: dict[str, Any], fmt: str) -> dict[str, str]:
     """客户端导入时用到的元信息响应头。
@@ -5500,6 +5642,8 @@ async def http_sub(request: web.Request) -> web.Response:
     requested_kind = request.query.get("target", "")
     if kind:
         requested_kind = kind
+    # 2026-12-25: explicit format suffix/param -> never the HTML picker
+    _explicit_kind = bool(requested_kind)
     kind = normalize_format(detect_target_format(user_agent, requested_kind))
     user_id = int(sub["user_id"])
     # 授权检查：订阅归属者被收回授权后，其订阅链接立即失效
@@ -5508,6 +5652,16 @@ async def http_sub(request: web.Request) -> web.Response:
     _blocked = await guardx.gate(user_id, request, what="订阅")
     if _blocked is not None:
         return _blocked
+    # 2026-12-25: browser opening /sub/<token> (no format suffix) -> 302 to the
+    # short-link HTML picker page; subscription clients still get raw YAML.
+    if not _explicit_kind and wants_html_picker(user_agent):
+        try:
+            _sc = await store.create_short(user_id, f"{PUBLIC_BASE_URL}/sub/{token}")
+            raise web.HTTPFound(f"{PUBLIC_BASE_URL}/s/{_sc}")
+        except web.HTTPException:
+            raise
+        except Exception:
+            pass
     # 鉴权/防盗用通过后才读缓存：删订阅、收回授权、被限流都不会命中旧内容。
     cache_key = (token, kind)
     etag_in = (request.headers.get("If-None-Match") or "").strip()
@@ -5567,6 +5721,9 @@ async def http_sub(request: web.Request) -> web.Response:
     )
 # 单个聚合响应最多携带的节点数。有的机场单条订阅就有 17 万节点，
 # 全量聚合会让请求直接超时（实测 60s 无响应），客户端也消化不了。
+# 2026-12-26：Sub-Store ClashMeta 与本地 to_clash 都不认的协议类型（ninja / mieru），
+# 先剔除再计数/重编号，保证 X-Node-Count 与正文 proxies 条数一致。
+_CLASH_DROP_TYPES = ("ninja", "mieru")
 AGG_NODE_LIMIT = 2000
 # 超过这个节点数的订阅，点击格式按钮时跳过"能否产出内容"的预检，
 # 避免在回调里做一次全量转换。
@@ -5616,10 +5773,14 @@ async def http_agg(request: web.Request) -> web.Response:
     _gen = _CACHE_GEN  # [2026-11-27 P0#3] 聚合渲染前记代次
     nodes = await mapped_nodes_for_user(user_id)
     nodes = filter_anytls(nodes, await anytls_mode_of(user_id))
+    # 2026-12-20：ninja 类型引擎 / 本地渲染都不认（会被丢弃），先剔除再重编号，避免编号缺口
+    nodes = [n for n in nodes if str(n.get("type", "")).lower() not in _CLASH_DROP_TYPES]
     truncated = False
     if len(nodes) > AGG_NODE_LIMIT:
         nodes = nodes[:AGG_NODE_LIMIT]
         truncated = True
+    # 2026-12-20：去 anytls / 截断后再整表重编号，避免某地区编号出现缺口
+    nodes = UNIFY.renumber_node_names(nodes)
     # 聚合订阅也要带上名称+流量头，否则客户端显示成 URL/数字
     subs_all = await store.list_subs(user_id, with_nodes=False)
     agg_sub = _aggregate_meta(subs_all)
@@ -6287,7 +6448,7 @@ async def weekly_update_due(user_id: int, now: float) -> bool:
         await store.set_feature_setting(user_id, "auto_metadata_completed_at", str(int(now)))
         return False
     return now >= float(raw) + AUTO_FLOW_REFRESH_MINUTES * 60
-def weekly_update_notice(subs: list[dict[str, Any]], updated_count: int) -> tuple[str, InlineKeyboardMarkup]:
+async def weekly_update_notice(subs: list[dict[str, Any]], updated_count: int) -> tuple[str, InlineKeyboardMarkup]:
     invalid = []
     pending = []
     for index, sub in enumerate(subs, 1):
@@ -6298,6 +6459,11 @@ def weekly_update_notice(subs: list[dict[str, Any]], updated_count: int) -> tupl
             continue
         row = (index, sub, reason)
         (invalid if confirmed else pending).append(row)
+    # 2026-12-25：拉取失败但存量节点还有能连的 → 不用管，不列进「可检查后删除 / 需要检查」
+    alive_ids = await sub_alive_ids([r[1] for r in invalid + pending])
+    if alive_ids:
+        invalid = [r for r in invalid if int(r[1].get("id") or 0) not in alive_ids]
+        pending = [r for r in pending if int(r[1].get("id") or 0) not in alive_ids]
     lines = ["🔄 <b>每周订阅更新完成</b>", f"已检查 {updated_count} 条远程订阅"]
     rows = []
     for title, entries in [("🗑 以下订阅可检查后删除", invalid), ("⚠️ 以下订阅需要检查", pending)]:
@@ -6310,6 +6476,8 @@ def weekly_update_notice(subs: list[dict[str, Any]], updated_count: int) -> tupl
             rows.append([InlineKeyboardButton(f"📋 #{index} {str(sub.get('name') or '未命名')[:18]}", callback_data=f"sub:open:{int(sub['id'])}:{(index - 1) // 8}")])
         if len(entries) > 12:
             lines.append(f"其余 {len(entries) - 12} 条请进入订阅列表查看。")
+    if alive_ids:
+        lines.extend(["", f"<i>另有 {len(alive_ids)} 条拉取失败，但存量节点仍可连接，已忽略（不用管）。</i>"])
     if invalid or pending:
         lines.extend(["", "需要删除时，进入详情点击「删除订阅」确认。暂时超时或源站故障会保留旧数据，不自动删除。"])
     else:
@@ -6330,7 +6498,7 @@ async def run_weekly_metadata_updates(app: Application, now: float) -> None:
         # 2026-11-27：return_exceptions —— 单个订阅炸掉不该中止这个用户的整批刷新。
         await asyncio.gather(*(refresh_one(sub) for sub in remote), return_exceptions=True)
         current = await store.list_subs(user_id)
-        text, keyboard = weekly_update_notice(current, len(remote))
+        text, keyboard = await weekly_update_notice(current, len(remote))
         # 通知发不出去（拉黑/退群）只记日志；completed_at 必须无条件推进，
         # 否则每周都会重新撞这一个人，把后面的用户全部饿死。
         try:

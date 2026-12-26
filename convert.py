@@ -607,6 +607,13 @@ def parse_share_link(url: str) -> dict[str, Any] | None:
             "skip-cert-verify": qs.get("insecure") in ("1", "true", "True"),
             "client-fingerprint": qs.get("fp") or "chrome",
         })
+        # 2026-12-26：anytls + Reality（pbk/sid）此前被丢弃 -> Clash 输出缺 reality-opts，
+        # 客户端按普通 TLS 握手必失败；Sub-Store 也会静默丢掉这类节点。
+        if qs.get("pbk"):
+            node["reality-opts"] = {
+                "public-key": qs.get("pbk") or "",
+                "short-id": qs.get("sid") or "",
+            }
     else:
         node["raw"] = url
     return node
@@ -1243,11 +1250,50 @@ guard_url = _guard_url
 def _too_large(note: str) -> tuple[list[dict[str, Any]], dict[str, Any], str]:
     return [], {"traffic_used": None, "traffic_total": None, "expire_at": None, "profile_name": None}, note
 
+# ── 2026-12-24 订阅源站限流（HTTP 429 + Retry-After）─────────────────────
+# 实测 session.monikacloud.net：同一订阅 token 30 分钟窗口内成功 4 次后，
+# 源站返回 429 + retry-after（≈1790s，逐秒倒数，重复打不延长锁定）+ 正文
+# 「订阅拉取已暂停，请在北京时间 2026-12-24 15:04:07 后重试。已导入的节点配置仍可使用。」
+# 换 UA、换出口 IP 全是 429（同一解锁时刻）→ 这是按 token 的全局冷却。
+# 旧逻辑把 429 当「可换 UA 重试」，一次失败连打 5 个 UA；自动刷新还会继续撞。
+# 这里记下解锁时刻：到点前 fetch_subscription 直接返回 429，不发任何请求。
+_RATE_LIMIT_UNTIL: dict[str, float] = {}
+
+def rate_limit_remaining(url: str) -> int:
+    """距该订阅解锁还剩多少秒（0 = 当前没被限流）。"""
+    until = float(_RATE_LIMIT_UNTIL.get(str(url)) or 0)
+    return max(0, int(until - time.time()))
+
+def rate_limit_until(url: str) -> int:
+    """解锁的 unix 时间戳（0 = 未知）。"""
+    return int(_RATE_LIMIT_UNTIL.get(str(url)) or 0)
+
+def _remember_rate_limit(url: str, meta: dict[str, Any]) -> None:
+    until = int((meta or {}).get("_rate_limit_until") or 0)
+    if until > 0:
+        prev = float(_RATE_LIMIT_UNTIL.get(str(url)) or 0)
+        if until > prev:
+            _RATE_LIMIT_UNTIL[str(url)] = float(until)
+
+def rate_limit_meta(url: str) -> dict[str, Any]:
+    """冷却期内合成一份 meta，让上层（bot.py 健康判定 / 文案）照常拿到解锁时刻。"""
+    until = rate_limit_until(url)
+    left = max(0, int(until - time.time()))
+    return {"_retry_after": left, "_rate_limit_until": until,
+            "_error_evidence": "rate_limited", "_error_evidence_at": int(time.time())}
+
+def fetch_proxy() -> str | None:
+    """2026-12-24：SUB_FETCH_PROXY → 订阅抓取走 HTTP 代理（CONNECT）。
+    背景：源站按出口 IP 封云服务器（Oracle AS31898 实测 403「当前网络不允许拉取订阅」），
+    本机直连拿不到正文；设了代理后只影响订阅抓取，其它 HTTP 调用不受影响。"""
+    return (os.environ.get("SUB_FETCH_PROXY") or "").strip() or None
+
 async def _fetch_subscription_once(url: str, timeout: int, user_agent: str) -> tuple[list[dict[str, Any]], dict[str, Any], str | None]:
     headers = {
         "User-Agent": user_agent,
         "Accept": "*/*",
     }
+    _proxy = fetch_proxy()
     try:
         await guard_url_async(url)
         async with aiohttp.ClientSession() as session:
@@ -1261,6 +1307,7 @@ async def _fetch_subscription_once(url: str, timeout: int, user_agent: str) -> t
                     timeout=aiohttp.ClientTimeout(total=timeout),
                     allow_redirects=False,
                     ssl=_insecure_ssl_for(target),
+                    proxy=_proxy,
                 )
                 location = resp.headers.get("Location") if resp.status in (301, 302, 303, 307, 308) else None
                 if not location:
@@ -1290,6 +1337,17 @@ async def _fetch_subscription_once(url: str, timeout: int, user_agent: str) -> t
                     if ev:
                         meta["_error_evidence"] = ev
                         meta["_error_evidence_at"] = int(time.time())
+                    if resp.status == 429:
+                        # 2026-12-24：Retry-After 是秒数（实测 1790 → 1749 逐秒倒数），
+                        # 记下解锁时刻，供 fetch_subscription 冷却与 bot.py 文案使用。
+                        _ra = str(resp.headers.get("Retry-After") or "").strip()
+                        _secs = int(_ra) if _ra.isdigit() else 0
+                        if _secs > 0:
+                            meta["_retry_after"] = _secs
+                            meta["_rate_limit_until"] = int(time.time()) + _secs
+                        elif not ev and ("订阅拉取已暂停" in body or "请在北京时间" in body):
+                            meta["_error_evidence"] = "rate_limited"
+                            meta["_error_evidence_at"] = int(time.time())
                     return [], meta, f"HTTP {resp.status}"
                 # 2026-10-30：不能只按 Content-Type 判网页。实测 cdn.heureka.club 用
                 # text/html 发标准 Clash YAML、mxlsub.com 用 text/html 发 base64 节点列表，
@@ -1351,6 +1409,12 @@ def classify_error_body(status: int, body: str) -> str:
     t = (body or "")[:1024].lower()
     if not t:
         return ""
+    if "订阅拉取已暂停" in t or "请在北京时间" in t:
+        # 2026-12-24：中文限流正文（「订阅拉取已暂停，请在北京时间 … 后重试」）
+        return "rate_limited"
+    if "当前网络不允许拉取订阅" in t or "请关闭云服务器代理" in t:
+        # 2026-12-24：按出口 IP 封云服务器（实测 Oracle AS31898 → 403，香港家宽 / dedirock 正常）
+        return "dc_blocked"
     if "token is error" in t or "token is expired" in t or "invalid token" in t:
         return "token_error"
     if "account has been disabled" in t or "account is disabled" in t or "account has been suspended" in t:
@@ -1530,6 +1594,11 @@ async def _fetch_with_ua_rotation(url: str, timeout: int,
             last_meta = meta
         if err:
             last_err = err
+        # 2026-12-24：429 + Retry-After 是整条订阅的全局冷却（按 token 计，换 UA 一样 429），
+        # 立刻记下解锁时间并停止轮询，别再白打剩下 4 个 UA。
+        if meta and meta.get("_rate_limit_until"):
+            _remember_rate_limit(url, meta)
+            break
         if nodes:
             # 2026-11-08 占位守卫：解析出的节点全是「官网/剩余流量/127.0.0.1」类
             # 占位内容时不能当成功 —— 实测一分机场 CFW UA 只回 1 个官网占位节点，
@@ -1548,6 +1617,9 @@ async def _fetch_with_ua_rotation(url: str, timeout: int,
         # token 真死：不再轮询（证据来自本次响应的分类结果，零额外请求）
         if _dead_token_from_evidence(meta):
             break
+        # 2026-12-24：云服务器 IP 被封（403）与 UA 无关，换 UA 只会多打 4 次
+        if str((meta or {}).get("_error_evidence") or "") == "dc_blocked":
+            break
         # 与 UA 无关的错误 -> 停
         if err and not _retriable_fetch_err(err):
             break
@@ -1558,9 +1630,14 @@ async def _fetch_with_ua_rotation(url: str, timeout: int,
 
 
 async def fetch_subscription(url: str, timeout: int = 25) -> tuple[list[dict[str, Any]], dict[str, Any], str | None]:
+    # 2026-12-24：冷却期内直接返回 429，一个请求都不发（连 5 个 UA 都省了）。
+    if rate_limit_remaining(url) > 0:
+        return [], rate_limit_meta(url), "HTTP 429"
     # 2026-11-08：备用路径从「单一 FALLBACK_SUB_UA」升级为「UA 轮询」。
     # 实测 curl/8.14.1 对部分源站反而是 403，真实客户端 UA 才稳。
     nodes, meta, err = await _fetch_with_ua_rotation(url, timeout)
+    if meta and meta.get("_rate_limit_until"):
+        _remember_rate_limit(url, meta)
     return nodes, meta, err
 
 
@@ -1832,9 +1909,13 @@ def node_to_share(node: dict[str, Any]) -> str:
         )
 
     if typ == "anytls":
+        _reality = node.get("reality-opts") if isinstance(node.get("reality-opts"), dict) else {}
         params = {
             "sni": node.get("sni") or node.get("servername"),
             "insecure": 1 if node.get("skip-cert-verify") else None,
+            "fp": node.get("client-fingerprint"),
+            "pbk": _reality.get("public-key"),
+            "sid": _reality.get("short-id"),
         }
         return f"anytls://{quote(str(node.get('password') or ''), safe='')}@{server}:{port}{_qs(params)}{tag}"
 
