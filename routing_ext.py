@@ -458,6 +458,26 @@ def _host_of(url: str) -> str:
 
 
 # ── 注入：Clash 系 ──
+
+def _sub_host_policy(data: dict) -> str:
+    """订阅域名规则走哪个出口（2026-12-25）。
+
+    不再写死 DIRECT：用户本地直连 Cloudflare 443 会被 TLS 重置
+    （浏览器 ERR_CONNECTION_CLOSED / Clash Verge 导入 tls handshake eof），
+    写死 DIRECT 等于把订阅链接掐死。改成跟随配置里 MATCH 的出口（代理组），
+    没有 MATCH 就用主组「🚀 节点选择」，都没有才退回 DIRECT。
+    """
+    for r in data.get("rules") or []:
+        if isinstance(r, str) and r.strip().upper().startswith("MATCH,"):
+            pol = r.split(",", 1)[1].strip()
+            if pol and pol.upper() != "DIRECT":
+                return pol
+    for g in data.get("proxy-groups") or []:
+        if isinstance(g, dict) and g.get("name") == "🚀 节点选择":
+            return "🚀 节点选择"
+    return "DIRECT"
+
+
 def _inject_clash(body: str) -> str:
     try:
         data = yaml_load(body)
@@ -483,6 +503,19 @@ def _inject_clash(body: str) -> str:
 
     def reg_name(g):
         return f"{g['flag']} {g['cn']}节点"
+
+    # 2026-12-22: Sub-Store 引擎只吐 proxies 不带 proxy-groups，补齐主控组/自动选择组，
+    # 否则下方用途组引用「🚀 节点选择」「♻️ 自动选择」指向不存在的组，内核拒载整份配置。
+    if "🚀 节点选择" not in existing:
+        groups.insert(0, {"name": "🚀 节点选择", "type": "select",
+                          "proxies": (node_names + ["♻️ 自动选择", "DIRECT"]) if node_names else ["DIRECT"]})
+        existing.add("🚀 节点选择")
+    if "♻️ 自动选择" not in existing:
+        groups.append({"name": "♻️ 自动选择", "type": "url-test",
+                       "url": "http://www.gstatic.com/generate_204",
+                       "interval": 300, "tolerance": 50,
+                       "proxies": node_names or ["DIRECT"]})
+        existing.add("♻️ 自动选择")
 
     # 主控组：补上地区组入口（不重建，避免覆盖用户自定义）
     main = next((g for g in groups if isinstance(g, dict) and g.get("name") == "🚀 节点选择"), None)
@@ -549,7 +582,7 @@ def _inject_clash(body: str) -> str:
     #    命中 MATCH 就走代理（浪费流量，代理不通时还会拉不到规则）。
     injected: list[str] = []
     if host:
-        injected.append(f"DOMAIN,{host},DIRECT")
+        injected.append(f"DOMAIN,{host},{_sub_host_policy(data)}")
     for key in ROUTE_ORDER:
         g = ROUTE_GROUPS[key]
         injected.append(f"RULE-SET,route-{key},{g['policy']}")

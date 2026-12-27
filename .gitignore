@@ -13,3 +13,7 @@ archive/
 __pycache__/
 .venv/
 data/
+
+# 一次性证据/补丁脚本（2026-12-27）
+qa-evidence/
+patch_extract.py

@@ -162,7 +162,7 @@ async def main() -> int:
     check("客户端页列出安卓客户端", any(d.endswith(":cmfa") for d in datas(kb2)), str(datas(kb2)[:4]))
     q = await tap(f"sub:pick:{sub['id']}:cmfa")
     text3 = q.message.sent[-1][0]
-    m = re.search(r"/s/([A-Za-z0-9]+)", text3)
+    m = re.search(r"/s/([A-Za-z0-9_-]+)", text3)
     code = m.group(1) if m else ""
     check("生成该订阅的短链", bool(code), text3[:60])
     row = await store.get_short(code) if code else None
@@ -175,7 +175,7 @@ async def main() -> int:
     q = await tap("collect:fmt:c:clash")
     text4 = q.message.sent[-1][0] if q.message.sent else ""
     check("合集取链给出短链", "/s/" in text4, text4[:60])
-    mc = re.search(r"/s/([A-Za-z0-9]+)", text4)
+    mc = re.search(r"/s/([A-Za-z0-9_-]+)", text4)
     codec = mc.group(1) if mc else ""
     rowc = await store.get_short(codec) if codec else None
     check("合集短链指向 /collect/", bool(rowc) and "/collect/" in str(rowc.get("target_url")),

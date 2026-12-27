@@ -90,7 +90,9 @@ def main():
     ok("cn_poll_results" not in src, "无 cn_poll_results 调用")
 
     print("\n[5] 剩余 CN 相关代码仍可导入（无孤立依赖）")
-    ok("cnretest_ext" not in src, "cnretest_ext 导入已摘（无残留死导入）")
+    # 2026-11-29：国内实测重新接线。旧断言「cnretest_ext 不该被导入」已过期，
+    # 现在要求它必须由 run_latency_test 按需导入（手机优先，离线回退 VPS 内核）。
+    ok("import cnretest_ext as _CN" in src, "run_latency_test 接入 cnretest_ext")
     ok(callable(getattr(bot, "build_app", None)), "build_app 可调用")
 
     print(f"\n结果: {PASS} passed, {FAIL} failed")

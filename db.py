@@ -402,7 +402,7 @@ class Store:
         return await self.get_sub(user_id, sub_id)
 
     async def delete_sub(
-        self, user_id: int, sub_id: int, purge_links: bool = True
+        self, user_id: int, sub_id: int, purge_links: bool = True, *, expected_nodes_json: str | None = None
     ) -> dict[str, Any] | None:
         """Move a subscription to the recycle bin.
 
@@ -440,9 +440,12 @@ class Store:
                 ),
             )
             # 失败计数/上次成功时间随订阅删掉；恢复后重新累计（删前状态已在 last_error 里）
-            cur = await db.execute(
-                "DELETE FROM subscriptions WHERE user_id=? AND id=?", (user_id, sub_id)
-            )
+            sql = "DELETE FROM subscriptions WHERE user_id=? AND id=?"
+            params = (user_id, sub_id)
+            if expected_nodes_json is not None:
+                sql += " AND nodes_json=?"
+                params += (expected_nodes_json,)
+            cur = await db.execute(sql, params)
             if not cur.rowcount:
                 await db.rollback()
                 return None
@@ -661,8 +664,21 @@ class Store:
             return cur.rowcount
 
     async def create_short(self, user_id: int, target_url: str) -> str:
-        code = secrets.token_urlsafe(6)
+        """同一用户 + 同一目标地址复用已有短码。
+
+        2026-12-25：以前每点一次「格式 / 短链」都 INSERT 一条新记录，同一个订阅
+        反复取链会得到一堆互不相同的短码（用户会以为「取链接不对 / 每次都不一样」）。
+        """
         async with self.connection() as db:
+            cur = await db.execute(
+                "SELECT code FROM short_links WHERE user_id=? AND target_url=? "
+                "ORDER BY created_at DESC LIMIT 1",
+                (user_id, target_url),
+            )
+            row = await cur.fetchone()
+            if row:
+                return str(dict(row)["code"])
+            code = secrets.token_urlsafe(6)
             await db.execute(
                 "INSERT INTO short_links(code,user_id,target_url,created_at) VALUES(?,?,?,?)",
                 (code, user_id, target_url, int(time.time())),

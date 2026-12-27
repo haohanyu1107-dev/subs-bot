@@ -368,10 +368,11 @@ def _format_real_report(results: list[ProbeResult], ok: list[ProbeResult], faile
     display_ok = ranked[:10]
     display_failed = failed[:5]
     lines = [
-        f"📶 <b>真实延迟测试（国内目标）</b> — 成功 {len(ok)} / 失败 {len(failed)}",
-        (f"<i>共测 {len(results)} 个节点：经 mihomo 访问国内探测目标"
-         "（vivo / 小米 / 华为 generate_204），每节点采样 3 次取最小值，"
-         "按真实延迟升序。</i>"),
+        f"📶 <b>真实延迟测试</b> · 可达 {len(ok)} / 失败 {len(failed)}",
+        (f"<i>共测 {len(results)} 个节点：经 mihomo 访问国际连通性端点"
+         "（gstatic generate_204，不通时回退国内端点），每节点采样 3 次取最小值。"
+         "这测的是「用这条线路访问境外」的体感，不是访问国内站点的耗时。</i>"),
+        SOURCE_LINE.get(str(REAL_SOURCE or ""), SOURCE_LINE["vps"]),
         "",
     ]
     for result in display_ok:
@@ -411,6 +412,17 @@ def latency_summary_line(results: list[ProbeResult], label: str = "最低延迟"
         f"📶 {label}：{html.escape(best.node_name[:24])} "
         f"{fmt_latency(best.latency_ms)}"
     )
+
+
+# 2026-12-02：真实延迟报告必须写清「从哪个出口测的」。
+# 手机执行器在线 → 手机移动网络；离线 → VPS(洛杉矶) 兜底，两者同一节点的数字
+# 能差 3~5 倍。不标来源时，用户只会觉得「延迟测试根本不准」。
+REAL_SOURCE: str = "vps"
+SOURCE_LINE: dict[str, str] = {
+    "phone": "✅ <i>出口：你的手机移动网络（本机真实出网）</i>",
+    "vps": ("⚠️ <i>出口：VPS（洛杉矶）—— 只反映服务器出口，"
+            "不代表你手机网络的连通性（手机执行器离线时的兜底）。</i>"),
+}
 
 
 def format_probe_report(results: list[ProbeResult], mode: str = "tcp") -> str:

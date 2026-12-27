@@ -98,8 +98,11 @@ def case_report():
     mid = F.ProbeResult("🇸🇬 新加坡 B", "vmess", "s1", 443, True, 130.0)
     dead = F.ProbeResult("🇺🇸 美国 D", "ss", "u1", 443, False, None, "连接超时")
     text = F.format_probe_report([slow, fast, mid, dead], mode="real")
-    check("标题写明「真实延迟测试（国内目标）」", "真实延迟测试（国内目标）" in text, text)
-    check("成功/失败计数", "成功 3 / 失败 1" in text, text)
+    # 2026-12-05 修：代码标题已改为「📶 真实延迟测试 · 可达 N / 失败 N」，
+    # 且注明是经 mihomo 访问国际端点（不是国内目标），断言跟着对齐。
+    check("标题写明「真实延迟测试」", "真实延迟测试" in text, text)
+    check("标题写明国际端点口径", "国际" in text, text)
+    check("可达/失败计数", "可达 3 / 失败 1" in text, text)
     i_fast, i_mid, i_slow = text.find("日本"), text.find("新加坡"), text.find("香港")
     check("按延迟升序排列", 0 <= i_fast < i_mid < i_slow, f"{i_fast},{i_mid},{i_slow}")
     check("每行带毫秒数", "62 ms" in text and "130 ms" in text and "240 ms" in text, text)

@@ -23,6 +23,7 @@ from contextlib import suppress
 from types import SimpleNamespace
 import html
 import logging
+import time
 
 from config import PUBLIC_BASE_URL
 from subs_format import format_key, normalize_format
@@ -53,6 +54,7 @@ REQUIRES_BOT = (
     "render_nodes",
     "render_rules",
     "run_update_all",
+    "sub_nodes_alive",
     "subscription_deletable",
     "store",
 )
@@ -225,34 +227,48 @@ async def handle(data: str, q, context: ContextTypes.DEFAULT_TYPE,
             await q.edit_message_text("已保留疑似失效订阅。", reply_markup=keep_kb)
         return
     if data == "upd:delfailed":
-        subs = await store.list_subs(user_id)
+        subs = await store.list_subs(user_id, with_nodes=True)
         doomed = [x for x in subs if subscription_deletable(x)]
-        detail = failed_detail_lines(subs, doomed, 10, order=subs)
-        removed = kept = 0
+        removed = []
         kept_alive: list[str] = []
+        unknown = 0
+        deadline = time.monotonic() + 60.0
         for sub in doomed:
-            # 源站 4xx/410 不等于节点已死：存量节点还有能连的就保留（用户口径 2026-11-28）
-            alive, alive_n = await _fmt().sub_nodes_alive(sub)
-            if alive:
-                kept += 1
-                kept_alive.append(f"{html.escape(str(sub.get('name') or '未命名')[:24])}（{alive_n} 个可连）")
+            left = deadline - time.monotonic()
+            if left <= 0:
+                unknown += 1
                 continue
-            if await store.delete_sub(user_id, int(sub["id"])):
-                removed += 1
+            try:
+                state, alive_n = await _b.sub_nodes_alive(sub, seconds=min(20.0, left))
+            except Exception:
+                log.exception("删除前复核异常，保留订阅 id=%s", sub.get("id"))
+                state = "unknown"
+            if state == "alive":
+                kept_alive.append(f"{html.escape(str(sub.get('name') or '未命名')[:24])}（{alive_n} 个可连）")
+            elif state == "dead":
+                if await store.delete_sub(user_id, int(sub["id"]), expected_nodes_json=sub["nodes_json"]):
+                    removed.append(sub)
+                else:
+                    unknown += 1
+            else:
+                unknown += 1
+        detail = failed_detail_lines(subs, removed, 10, order=subs)
         done_kb = InlineKeyboardMarkup([
             [
                 InlineKeyboardButton("📦 订阅列表", callback_data="list:page:0"),
                 InlineKeyboardButton("🏠 主菜单", callback_data="list:home"),
             ]
         ])
-        text = f"✅ 已删除 {removed} 条失效/耗尽/过期订阅。"
-        if kept:
-            text += f"\n🟢 保留 {kept} 条「链接已失效但存量节点仍可连接」的订阅"
+        text = f"✅ 已删除 {len(removed)} 条失效/耗尽/过期订阅。"
+        if kept_alive:
+            text += f"\n🟢 保留 {len(kept_alive)} 条存量节点仍可连接的订阅"
             text += "\n<i>" + "、".join(kept_alive[:8]) + ("…" if len(kept_alive) > 8 else "") + "</i>"
+        if unknown:
+            text += f"\n🟡 保留 {unknown} 条未确认失效的订阅（探测不确定或未完成）。"
         text += "\n<i>30 天内可在「♻️ 回收站」恢复</i>"
         if detail:
             text += f"\n\n{detail}"
-        text += f"\n\n<i>剩余 {len(subs) - removed} 个订阅</i>"
+        text += f"\n\n<i>剩余 {len(subs) - len(removed)} 个订阅</i>"
         with suppress(Exception):
             await q.edit_message_text(text, reply_markup=done_kb, parse_mode=ParseMode.HTML)
         return

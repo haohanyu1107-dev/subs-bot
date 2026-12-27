@@ -83,6 +83,13 @@ async def main():
           f"{bot.eff_total(manual)}/{bot.eff_used(manual)}")
     check("hum_gb 可读化", "GB" in bot.hum_gb(500.0), bot.hum_gb(500.0))
 
+    # 5) 本地导入（uploaded://）详情卡：不把内部标记当订阅链接，直接给 /sub/<token>
+    imp = await bot.store.add_imported_sub(uid, "本地导入机场", NODES)
+    dimp = subs_list.detail_text(imp, 3, NODES)
+    check("uploaded:// 不进卡片", "uploaded://" not in dimp, dimp[:200])
+    check("本地导入卡片给出导出链接", f"/sub/{imp['token']}" in dimp, dimp[:200])
+    check("sub link is tap-to-copy <code>", ('<code>' + bot.sub_smart_url(imp["token"]) + '</code>') in dimp and '<a href="' + bot.sub_smart_url(imp["token"]) + '"' not in dimp, dimp[:260])
+
 
 if __name__ == "__main__":
     asyncio.run(main())

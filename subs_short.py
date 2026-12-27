@@ -80,10 +80,20 @@ def short_result_text(
     lines = [
         f"🔗 <b>{html.escape(label)}</b> · {html.escape(scope)}",
         f"<i>{html.escape(subtitle)}</i>",
-        "",
-        f"<code>{html.escape(short)}</code>",
     ]
-    dl = format_deeplink(client, short, deeplink_name) if client else ""
+    if client == "smart":
+        # 2026-12-25: 点「智能适配」后不知道这链接对 Clash Verge 是否可用，补一行口径。
+        lines.append(
+            "<i>智能适配按客户端 UA 自动出格式：Clash Verge / Mihomo / FlClash → Clash，"
+            "Sing-box / Hiddify / Karing → Sing-box，小火箭 / v2rayN / NekoBox → Base64。</i>"
+        )
+    lines.append("")
+    lines.append(f"<code>{html.escape(short)}</code>")
+    # 2026-12-25: 指定了客户端的取链结果，深链必须带格式后缀（/s/<code>/<client>），
+    # 否则客户端拉起来走「智能适配」，UA 不被识别时会拿到别的格式（如 Surge 拿到 Clash YAML）。
+    dl = ""
+    if client and client != "smart":
+        dl = format_deeplink(client, f"{short.rstrip('/')}/{quote(client, safe='')}", deeplink_name)
     if dl:
         lines.append("")
         lines.append(f'📲 <a href="{html.escape(dl, quote=True)}">一键导入 {html.escape(label)}</a>')

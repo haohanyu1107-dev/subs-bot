@@ -14,7 +14,7 @@
 """
 from __future__ import annotations
 
-import datetime
+from datetime import datetime
 import html
 import re
 from typing import Any
@@ -33,12 +33,16 @@ from subs_format import (
 )
 from convert import format_expire, is_unlimited_total, remain_text
 
+import subs_unify as UNIFY
+
 # bot 顶层依赖（启动自检用）。这些字典/函数只在 bot 里有一份，本模块只借用。
 REQUIRES_BOT = (
     "FORMAT_LABELS",
     "_SIZE_UNITS",
     "nodes_of",
     "error_evidence_line",
+    "subscription_health_full",
+    "sub_smart_url",  # 2026-12-25: uploaded:// / collect:// 卡片给出本机导出链接
 )
 
 _MISSING = object()
@@ -273,7 +277,7 @@ def parse_expire_input(text: str) -> int | None:
             # 按本地时区解释（naive datetime 的 timestamp() 即为本地口径）
             dt = datetime.strptime(raw, fmt)
             # 到期时间取当天结束，符合机场惯例
-            return int(dt.timestamp()) + 86399
+            return int(dt.replace(hour=23, minute=59, second=59).timestamp())
         except ValueError:
             continue
     return None
@@ -284,7 +288,7 @@ def _expire_display(sub: dict[str, Any]) -> str:
         return "不限时间"
     exp = eff_expire(sub)
     if not exp:
-        return _expire_hint_of(sub) or "未知"
+        return _expire_hint_of(sub) or "长期有效"  # 2026-12-27 列表同口径
     return remain_text(exp)
 
 def parse_auto_interval(raw: str) -> int | None:
@@ -308,7 +312,7 @@ def expire_line(sub: dict[str, Any]) -> str:
     exp = eff_expire(sub)
     if not exp:
         hint = _expire_hint_of(sub)
-        return f"{hint}（取自订阅正文）" if hint else "未知（源站未提供）"
+        return f"{hint}（取自订阅正文）" if hint else "长期有效"  # 2026-12-27 列表同口径
     prefix = "✍️ 手动设定: " if manual_expire_of(sub) else ""
     return f"{prefix}{format_expire(exp)}"
 
@@ -348,7 +352,8 @@ def list_button_label(idx: int, sub: dict[str, Any]) -> str:
     else:
         # 标准头缺失时用正文线索，别让用户看到「? GB」这种无信息量标签
         hint = flow_hint_text(sub, brief=True)
-        remain_s = hint or "? GB"
+        # 2026-12-27 列表同口径：流量不显示就是不限量
+        remain_s = hint or "不限量"
     exp = eff_expire(sub)
     now = int(time.time())
     if eff_expire_unlimited(sub):
@@ -358,7 +363,8 @@ def list_button_label(idx: int, sub: dict[str, Any]) -> str:
     elif exp is None or exp <= 0:
         # 没有标准到期时间时，看正文线索里有没有「长期有效」之类
         hint_exp = _expire_hint_of(sub)
-        days = hint_exp or "未知"
+        # 2026-12-27 列表同口径：日期不显示就是长期有效
+        days = hint_exp or "长期有效"
         is_expired = False
         is_soon = False
     else:
@@ -398,7 +404,7 @@ def sub_summary_line(idx: int, sub: dict[str, Any]) -> str:
             f"{used_txt}不限量<i>（{why}）</i> · {html.escape(expire)}"
         )
     remain = remain_traffic_gb(sub)
-    remain_s = hum_gb(remain)
+    remain_s = hum_gb(remain) if remain is not None else "不限量"  # 2026-12-27 列表同口径
     hint = flow_hint_text(sub)
     if remain is None and hint:
         exp = _expire_hint_of(sub)
@@ -410,73 +416,237 @@ def sub_summary_line(idx: int, sub: dict[str, Any]) -> str:
         )
     # 与详情页同口径：手动设定的到期日优先（eff_expire）
     _exp_ts = eff_expire(sub)
-    expire = remain_text(_exp_ts) if _exp_ts else "不限时间"
+    expire = remain_text(_exp_ts) if _exp_ts else "长期有效"  # 2026-12-27 列表同口径
     return (
         f"#{idx} <b>{html.escape(sub['name'])}</b>\n"
         f"剩余流量 {html.escape(remain_s)} · {html.escape(expire)}"
     )
+
+def _gb2(val) -> str:
+    """GB 两位小数（与 Node bot 的 gbFmt 一致：0.20 GB / 137416.80 GB）。"""
+    try:
+        return f"{float(val):.2f} GB"
+    except Exception:
+        return "0.00 GB"
+
+
+def _fmt_dt_cst(ts) -> str:
+    """时间戳 → 北京时间 YYYY-MM-DD HH:MM:SS（服务器 UTC，固定 +8）。"""
+    try:
+        t = int(ts or 0)
+    except Exception:
+        return ""
+    if t <= 0:
+        return ""
+    dt = datetime.utcfromtimestamp(t + 8 * 3600)
+    return dt.strftime("%Y-%m-%d %H:%M:%S")
+
+
+_PROTO_LABEL = {
+    "vless": "VLESS", "vmess": "VMESS", "trojan": "TROJAN", "ss": "SS", "ssr": "SSR",
+    "hysteria": "HYSTERIA", "hysteria2": "HYSTERIA2", "hy2": "HYSTERIA2", "tuic": "TUIC",
+    "anytls": "ANYTLS", "socks": "SOCKS", "socks5": "SOCKS5", "http": "HTTP",
+}
+
+
+def _proto_dist(nodes) -> str:
+    cnt: dict[str, int] = {}
+    for n in nodes or []:
+        k = str((n or {}).get("type") or "").lower()
+        if k:
+            cnt[k] = cnt.get(k, 0) + 1
+    if not cnt:
+        return ""
+    return " · ".join(
+        f"{_PROTO_LABEL.get(k, k.upper())}×{v}"
+        for k, v in sorted(cnt.items(), key=lambda kv: -kv[1])
+    )
+
+
+_SITE_RX = re.compile(
+    r"(?:永久官网|官网地址|官网|发布页|website)\s*[:：]?\s*(https?://[^\s,，;；)）\]】]+)", re.I
+)
+
+
+_REGION_CHIP_TOP = 8
+
+
+def _region_dist(nodes) -> str:
+    """节点按国家/地区聚合 → ``🇩🇪54 🇯🇵38 …``（数量降序，取前 8 个地区）。
+
+    2026-12-27 用户要求：详情卡（图1）增加国家显示 —— 与合集面板的
+    ``🌏 🇩🇪54 🇯🇵38 …`` 同一口径（subs_unify.unify_region_key + REGION_FLAG）。
+    占位/公告/官网节点（unify_region_key 为空）不参与统计。
+    """
+    dist: dict[str, int] = {}
+    for n in nodes or []:
+        if not isinstance(n, dict):
+            continue
+        key = UNIFY.unify_region_key(str(n.get("name") or ""))
+        if not key:
+            continue
+        dist[key] = dist.get(key, 0) + 1
+    if not dist:
+        return ""
+    top = sorted(dist.items(), key=lambda kv: (-kv[1], kv[0]))[:_REGION_CHIP_TOP]
+    return " ".join(f"{UNIFY.REGION_FLAG.get(k, '🌐')}{v}" for k, v in top)
+
+
+def _site_url_of(nodes) -> str:
+    for n in nodes or []:
+        m = _SITE_RX.search(str((n or {}).get("name") or ""))
+        if m:
+            return m.group(1).rstrip(".,;。，；")
+    return ""
+
+
+def _status_label(sub: dict[str, Any]) -> str:
+    """详情标题状态文案（🟢 状态正常 / ❌ 已过期 / 🚫 流量耗尽 / …）。"""
+    try:
+        cat, _why, hard = _parent("subscription_health_full")(sub)
+    except Exception:
+        cat, hard = "valid", False
+    if cat == "valid":
+        return "🟢 状态正常"
+    if cat == "expired":
+        return "❌ 已过期"
+    if cat == "drained":
+        return "🚫 流量耗尽"
+    if cat == "suspect":
+        return "⛔ 已失效" if hard else "❌ 无法访问"
+    if cat == "temporary":
+        return "⚠️ 暂时失败"
+    return "⚪ 暂无信息"
+
 
 def detail_text(
     sub: dict[str, Any],
     idx: int,
     nodes: list[dict[str, Any]] | None = None,
     extra: str = "",
+    short_url: str = "",
 ) -> str:
-    """订阅详情正文。
+    """订阅详情正文（2026-12-18 改版，对齐 Node bot「节点订阅库」卡片）：
 
-    ``extra`` 是调用方追加的一段补充（目前用于刷新后带回的国内延迟小结），
-    放在末尾的原始链接之前 —— 链接永远是最后一行，用户闭眼点得着。
+    📦 名称（🟢 状态正常）
+    订阅链接: <code>url</code>
+    <blockquote>流量详情 / 使用进度 / 剩余可用 / 过期时间 / 剩余时间 / 协议分布 / 更新时间</blockquote>
+    <blockquote expandable>📡 节点列表 + 永久官网 + · 节点名</blockquote>
     """
     if nodes is None:
         nodes = _parent("nodes_of")(sub)
     used = eff_used(sub)
     total = eff_total(sub)
     unlimited = eff_unlimited(sub)
-    # 复用 remain_traffic_gb：手动设过总量但没报已用时按 0 计，剩余显示全额，
-    # 与列表/汇总/内联搜索/排序保持同一口径，不再出现「剩余 未知」。
     remain_traffic = remain_traffic_gb(sub)
-    # 采用可展开的引用块 (expandable blockquote)，直接展示全量节点，客户端可原生点击下拉展开
-    # 为防极端大库（例如上千节点）撑爆 Telegram 单消息 4096 字符硬限制，安全展示前 60 个
     display_limit = 60
-    display_nodes = nodes[:display_limit]
-    node_lines = [
-        f"• {html.escape(str(n.get('name') or '未命名'))}" for n in display_nodes
-    ]
-    if not node_lines:
-        node_preview = "未解析到节点"
+
+    lines = [f"📦 <b>{html.escape(str(sub['name']))}</b>（{_status_label(sub)}）"]
+    url = str(sub.get("url") or "")
+    if url.startswith(("uploaded://", "collect://")):
+        # 2026-12-25: uploaded:// / collect:// 是本机内部标记，不是可用的订阅地址。
+        # 以前原样打进卡片，用户看到「订阅链接: uploaded://gW4edSGUeHk」找不到链接；
+        # 这里直接给本机导出的单订阅地址（/sub/<token>，按 UA 自动适配格式）。
+        _token = str(sub.get("token") or "")
+        try:
+            _export = _parent("sub_smart_url")(_token) if _token else ""
+        except Exception:
+            _export = ""
+        if _export:
+            # 2026-12-27 用户要求：链接做成「点一下即复制」→ <code>（TG 里点一下复制整条链接）
+            lines.append(f'订阅链接: <code>{html.escape(_export)}</code>')
+            lines.append("<i>本地导入（无上游源站）· 要指定客户端点「🧩 格式」</i>")
+        else:
+            lines.append("订阅链接: <i>本地导入（无上游源站）</i>")
+    elif url:
+        # 2026-12-27 用户要求：链接做成「点一下即复制」→ <code>（不再用 <a href>，点开是浏览器）
+        lines.append(f'订阅链接: <code>{html.escape(url)}</code>')
     else:
-        if len(nodes) > display_limit:
-            node_lines.append(f"\n<i>（前 {display_limit} 个已展示，点击下方按钮可翻页浏览全量 {len(nodes)} 个节点）</i>")
-        node_preview = "\n".join(node_lines)
-    hint = flow_hint_text(sub)
-    lines = [f"📊 <b>{html.escape(str(sub['name']))}</b>", "", "💧 <b>流量概览</b>"]
+        lines.append("订阅链接: <i>本地导入</i>")
+    if short_url:
+        # 2026-12-27: 对齐 Node bot 详情卡 —— 订阅链接下面补一行可长按复制的入口短链
+        lines.append(f'短链: <code>{html.escape(short_url)}</code>')
+
+    fl: list[str] = []
     if unlimited:
-        lines.append("剩余 <b>不限量</b>")
-        if used is not None:
-            lines.append(f"已用 {html.escape(hum_gb(used))}")
+        fl.append(f"流量详情: {_gb2(used) if used else '0.00 GB'} / 不限量")
+        fl.append(f"使用进度: ♾ 不限量（{'手动设定' if manual_is_unlimited(sub) else '机场未设流量上限'}）")
+        fl.append("剩余可用: 不限量")
     elif total is not None:
-        remaining = html.escape(hum_gb(remain_traffic)) if remain_traffic is not None else "未知"
-        lines.append(f"剩余 <b>{remaining}</b> / {html.escape(hum_gb(total))}")
-        if used is not None:
-            lines.append(f"已用 {html.escape(hum_gb(used))} · {html.escape(progress_bar(used, total))}")
-    elif hint:
-        lines.append(html.escape(hint))
-        lines.append("<i>数据取自订阅正文</i>")
-    elif used is not None:
-        lines.append(f"已用 {html.escape(hum_gb(used))} · 总量未知")
+        remaining = remain_traffic if remain_traffic is not None else 0.0
+        fl.append(f"流量详情: {_gb2(used or 0)} / {_gb2(total)}")
+        fl.append(f"使用进度: {progress_bar(used or 0, total)}")
+        fl.append(f"剩余可用: {_gb2(remaining)}")
     else:
-        lines.append("源站未提供流量信息")
-    lines.extend(["", "📅 <b>有效期</b>"])
+        hint = flow_hint_text(sub)
+        if hint:
+            fl.append(f"流量详情: {html.escape(hint)}")
+            fl.append("使用进度: <i>未知</i>")
+            fl.append("剩余可用: <i>未知</i>")
+        elif used is not None:
+            # 2026-12-27 用户口径：流量不显示（源站没给总量）就是不限量
+            fl.append(f"流量详情: {_gb2(used)} / 不限量")
+            fl.append("使用进度: ♾ 不限量（机场未设流量上限）")
+            fl.append("剩余可用: 不限量")
+        else:
+            # 2026-12-27 用户口径：流量不显示就是不限量
+            fl.append("流量详情: 0.00 GB / 不限量")
+            fl.append("使用进度: ♾ 不限量（机场未设流量上限）")
+            fl.append("剩余可用: 不限量")
+
     if eff_expire_unlimited(sub):
-        lines.append("长期有效 · 手动设定")
+        fl.append("过期时间: 长期有效")
+        fl.append("剩余时间: 长期有效")
     else:
-        lines.append(html.escape(expire_line(sub)))
-        if eff_expire(sub):
-            _disp = _expire_display(sub)
-            # 「已过期」再加「剩余」前缀读起来自相矛盾
-            lines.append(_disp if _disp == "已过期" else f"剩余 {html.escape(_disp)}")
-    lines.extend(["", f"📡 <b>节点 · {len(nodes)} 个</b>",
-                  f"<blockquote expandable>{node_preview}</blockquote>"])
+        exp = eff_expire(sub)
+        hint_exp = _expire_hint_of(sub)
+        if exp:
+            days = int((exp - time.time()) // 86400)
+            mark = " ✍️" if manual_expire_of(sub) else ""
+            fl.append(f"过期时间: {datetime.fromtimestamp(exp).strftime('%Y-%m-%d')}{mark}")
+            if days < 0:
+                fl.append(f"剩余时间: 已过期 {-days} 天")
+            elif days == 0:
+                fl.append("剩余时间: 今天到期")
+            else:
+                fl.append(f"剩余时间: {days} 天")
+        elif hint_exp:
+            fl.append(f"过期时间: {html.escape(hint_exp)}")
+            fl.append(f"剩余时间: {html.escape(hint_exp)}")
+        elif total is not None or used is not None:
+            # 源站给了流量但没给到期 → 长期有效（对齐卡片样式）
+            fl.append("过期时间: 长期有效")
+            fl.append("剩余时间: 长期有效")
+        else:
+            # 2026-12-27 用户口径：日期不显示就是长期有效
+            fl.append("过期时间: 长期有效")
+            fl.append("剩余时间: 长期有效")
+
+    proto = _proto_dist(nodes)
+    if proto:
+        fl.append(f"协议分布: {html.escape(proto)}")
+    region = _region_dist(nodes)
+    if region:
+        fl.append(f"国家分布: 🌏 {region}")
+    upd = _fmt_dt_cst(sub.get("last_ok_at") or sub.get("updated_at"))
+    if upd:
+        fl.append(f"更新时间: {upd}")
+    lines.append("<blockquote>" + "\n".join(fl) + "</blockquote>")
+
+    site = _site_url_of(nodes)
+    list_nodes = [n for n in (nodes or []) if not _SITE_RX.search(str((n or {}).get("name") or ""))]
+    arr = [f"📡 节点列表 ({len(nodes or [])} 个，支持下拉展开):"]
+    if site:
+        arr.append(f"永久官网: {html.escape(site)}")
+    if list_nodes:
+        for n in list_nodes[:display_limit]:
+            arr.append(f"· {html.escape(str((n or {}).get('name') or '未命名'))}")
+        if len(list_nodes) > display_limit:
+            arr.append(f"<i>…另有 {len(list_nodes) - display_limit} 个 · 点下方按钮看全部</i>")
+    else:
+        arr.append("<i>未解析到节点</i>")
+    lines.append("<blockquote expandable>" + "\n".join(arr) + "</blockquote>")
+
     notes = []
     if sub.get("name_locked"):
         notes.append("🔒 名称已锁定")
@@ -491,9 +661,8 @@ def detail_text(
             lines.append(ev_line)
     if extra:
         lines.extend(["", extra])
-    url = html.escape(str(sub['url']), quote=True)
-    lines.extend(["", f'<a href="{url}">🔗 原始订阅链接</a>'])
     return "\n".join(lines)
+
 
 def detail_keyboard(sub_id: int, page: int = 0, node_count: int = 0) -> InlineKeyboardMarkup:
     """订阅详情面板：6 行动作区（两列）+ 末行整宽「返回列表」。

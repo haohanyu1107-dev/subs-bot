@@ -326,6 +326,26 @@ def _inject_egern_ad(body: str, ad_url: str) -> str:
         return body
 
 
+
+def _sub_host_policy(data: dict) -> str:
+    """订阅域名规则走哪个出口（2026-12-25）。
+
+    不再写死 DIRECT：用户本地直连 Cloudflare 443 会被 TLS 重置
+    （浏览器 ERR_CONNECTION_CLOSED / Clash Verge 导入 tls handshake eof），
+    写死 DIRECT 等于把订阅链接掐死。改成跟随配置里 MATCH 的出口（代理组），
+    没有 MATCH 就用主组「🚀 节点选择」，都没有才退回 DIRECT。
+    """
+    for r in data.get("rules") or []:
+        if isinstance(r, str) and r.strip().upper().startswith("MATCH,"):
+            pol = r.split(",", 1)[1].strip()
+            if pol and pol.upper() != "DIRECT":
+                return pol
+    for g in data.get("proxy-groups") or []:
+        if isinstance(g, dict) and g.get("name") == "🚀 节点选择":
+            return "🚀 节点选择"
+    return "DIRECT"
+
+
 def _inject_clash(body: str, ad_url: str, mode: str) -> str:
     """Clash 系：rule-providers + rules。
 
@@ -370,7 +390,7 @@ def _inject_clash(body: str, ad_url: str, mode: str) -> str:
     # 既浪费流量，代理不通时还会拉不到规则。
     injected = []
     if host:
-        injected.append(f"DOMAIN,{host},DIRECT")
+        injected.append(f"DOMAIN,{host},{_sub_host_policy(data)}")
     injected.append(f"RULE-SET,{prov_name},REJECT")
     data["rules"] = injected + [r for r in rules if r not in injected]
 

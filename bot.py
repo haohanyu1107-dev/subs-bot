@@ -133,6 +133,7 @@ import subs_guard as SG  # 守卫/回收站组（2026-11-27 切出）
 import subs_admin as SAD  # 规则/更新/聚合组（2026-11-27 切出）
 import subs_unify as UNIFY  # 2026-12-18：节点名统一（🇭🇰 香港 DMIT 01）
 from db import Store, nodes_of
+import ai_probe as AI
 import adblock_ext as AB
 import routing_ext as RT
 import auth_ext as AE
@@ -376,11 +377,17 @@ _MENU_CANON: dict[str, str] = {
     "🚀 网速测试": "📶 延迟测试",
     "网速测试": "📶 延迟测试",
     "延迟测试": "📶 延迟测试",
-    # 回收站 / 帮助
+    # 回收站 / 帮助 / AI（底部按钮保持「📖 帮助菜单」；AI 入口在 ☰ 菜单栏 /ai，文本别名同样可用）
     "📥 撤销删除": "撤销删除",
     "♻️ 撤销删除": "撤销删除",
     "📖 帮助菜单": "帮助菜单",
     "❓ 帮助菜单": "帮助菜单",
+    # AI API 识别（与 /ai 同一入口）
+    "🤖 人工智能": "人工智能",
+    "人工智能": "人工智能",
+    "AI测试": "人工智能",
+    "AI 测试": "人工智能",
+    "ai测试": "人工智能",
 }
 MENU_TEXT_EXTRA = MENU_TEXT_EXTRA | frozenset(_MENU_CANON)
 
@@ -394,13 +401,13 @@ HELP_TEXT = (
     "📌 支持直接发送任意数量的订阅链接\n"
     "📄 支持上传 <code>.txt</code> / <code>.log</code> / <code>.yaml</code> / <code>.yml</code> 文本文档自动识别订阅链接和节点\n"
     "♻️ 支持在回收站中恢复最近 30 天删除的订阅\n"
-    "🤖 支持直接发送 <code>API 地址 + KEY</code> 测试 OpenAI 兼容接口可用性\n\n"
+    "🤖 支持直接发送 <code>API 地址 + KEY</code>（地址|Key、.env、JSON、curl 均可）自动识别并测试可用性；只发地址或 Key 也会提示\n\n"
     "/s &lt;关键词&gt; 搜索订阅\n"
     "/g &lt;关键词或链接&gt; 搜索 GitHub 公开代码\n"
     "/o &lt;关键词&gt; 导出搜索结果\n"
     "/d &lt;关键词或链接&gt; 删除名称或链接匹配的订阅\n"
     "/i &lt;排序方式&gt; 切换内联排序\n"
-    "/ai 批量测试 API 地址和 Key\n\n"
+    "/ai 批量测试 AI API 地址和 Key（支持一次多组）\n\n"
     "/rule - 管理订阅处理规则\n"
     "/ping - 测试订阅节点延迟\n"
     "/auto - 配置自动刷新和变化提醒\n"
@@ -411,7 +418,7 @@ HELP_TEXT = (
     "/anytls - anytls 兼容开关（keep 保留 / hide 隐藏，旧内核用 hide）\n"
     "/formats - 查看全部可用格式（按系统分类）\n"
     "/auth - 授权管理：谁能使用本机器人（管理员）\n\n"
-    "主菜单可直接使用：重置令牌、更新所有（含自动刷新设置）。\n\n"
+    "主菜单可直接使用：重置令牌、更新所有（含自动刷新设置）；AI 识别与测试在菜单栏 /ai。\n\n"
     f"内联发送订阅：输入 @{BOT_USERNAME} 或 @{BOT_USERNAME} 订阅名或链接内容\n"
     f"内联私密分享：输入 @{BOT_USERNAME} Share [x份数] [id用户ID] [s分钟] 分享内容\n\n"
     "<b>添加订阅</b>\n"
@@ -519,6 +526,31 @@ def sub_token_url(token: str, kind: str = "clash") -> str:
 def sub_smart_url(token: str) -> str:
     """按客户端 UA 自动选择格式的单订阅地址。"""
     return f"{PUBLIC_BASE_URL}/sub/{token}"
+
+
+async def detail_text_async(
+    sub: dict[str, Any],
+    idx: int,
+    nodes: list[dict[str, Any]] | None = None,
+    extra: str = "",
+) -> str:
+    """详情卡（带「短链:」行）—— 2026-12-27 对齐 @haohan_subbot 的订阅详情卡。
+
+    Node bot 的详情卡在「订阅链接」下面有一行 ``短链: <code>…/s/<code></code>``。
+    这里用同一条订阅的智能地址 (/sub/<token>) 取短码：db.create_short 对
+    「同用户 + 同目标地址」复用同一个 code，所以反复刷新不会换码；取码失败就
+    退回旧版卡片（无短链行），不影响详情页其它内容。
+    """
+    short_url = ""
+    try:
+        _tok = str(sub.get("token") or "")
+        _uid = int(sub.get("user_id") or 0)
+        if _tok and _uid:
+            _code = await store.create_short(_uid, sub_smart_url(_tok))
+            short_url = f"{PUBLIC_BASE_URL}/s/{_code}"
+    except Exception:
+        short_url = ""
+    return detail_text(sub, idx, nodes, extra=extra, short_url=short_url)
 def agg_url(token: str, kind: str = "clash") -> str:
     """聚合订阅地址：该用户全部订阅的节点合集，格式与单条订阅一致。
     SEC-02：路径携带 per-user 访问令牌（auth_users.agg_token）而非 TG 数字 ID，
@@ -2229,7 +2261,7 @@ async def cmd_api_test(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if context.user_data is not None:
         set_await(context.user_data, "api_test")
     await update.effective_message.reply_text(
-        "🧪 API 批量测试\n请发送要测试的 API 地址和 Key，每行一组：\n地址|Key",
+        "🧪 AI API 批量测试\n请发送要测试的 API 地址和 Key，每行一组：\n地址|Key\n\n也支持直接粘贴 .env、JSON 或 curl 命令，会自动识别。",
         reply_markup=MAIN_KB,
     )
 async def cmd_rule(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2918,10 +2950,12 @@ async def cmd_search_export(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     if not nodes:
         await update.effective_message.reply_text("匹配订阅暂无可导出节点。", reply_markup=MAIN_KB)
         return
-    await update.effective_message.reply_text(
+    _agg_u = agg_url(await store.get_or_create_agg_token(update.effective_user.id))
+    await update.effective_message.reply_html(
         f"📦 搜索导出完成：{len(hits)} 个订阅，{len(nodes)} 个节点\n"
-        f"{agg_url(await store.get_or_create_agg_token(update.effective_user.id))}",
+        f"<code>{html.escape(_agg_u)}</code>",
         reply_markup=MAIN_KB,
+        disable_web_page_preview=True,
     )
 async def cmd_search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if await deny(update):
@@ -3225,6 +3259,54 @@ async def ensure_collect_sub(user_id: int) -> dict[str, Any] | None:
         if s["url"] == COLLECT_URL:
             return s
     return await store.add_sub(user_id, COLLECT_NAME, COLLECT_URL)
+# ── 单节点合集：国家/地区分布（2026-12-27，对齐 Node bot bundlePanelText 图3）──
+_COLLECT_FLAG_RX = re.compile(r"[\U0001F1E6-\U0001F1FF]{2}")
+_COLLECT_CHIP_TOP = 8
+_COLLECT_PREVIEW = 6
+
+
+def collect_region_dist(nodes: list[dict[str, Any]]) -> list[tuple[str, int]]:
+    """合集节点按国家/地区聚合 → [(地区键, 数量)]，数量降序。键口径同 subs_unify.REGION_FLAG。"""
+    dist: dict[str, int] = {}
+    for n in nodes or []:
+        if not isinstance(n, dict):
+            continue
+        name = str(n.get("name") or "")
+        key = UNIFY.unify_region_key(name) or "other"
+        dist[key] = dist.get(key, 0) + 1
+    return sorted(dist.items(), key=lambda kv: (-kv[1], kv[0]))
+
+
+def collect_region_chips(nodes: list[dict[str, Any]], top: int = _COLLECT_CHIP_TOP) -> str:
+    """`🇭🇰14 🇯🇵13 …` 地区分布小标签（取前 top 个地区）。"""
+    return " ".join(
+        f"{UNIFY.REGION_FLAG.get(k, '🌐')}{v}" for k, v in collect_region_dist(nodes)[:top]
+    )
+
+
+def collect_node_flag(name: str) -> str:
+    """节点名对应的国旗；认不出地区给 🌐。"""
+    key = UNIFY.unify_region_key(str(name or ""))
+    return UNIFY.REGION_FLAG.get(key, "🌐") if key else "🌐"
+
+
+def collect_node_label(name: str, limit: int = 24) -> str:
+    """节点名去掉国旗后的纯文字（国旗单独放前面，避免重复）。"""
+    s = _COLLECT_FLAG_RX.sub("", str(name or "")).strip() or "未命名"
+    return s if len(s) <= limit else s[: max(1, limit - 1)] + "…"
+
+
+async def collect_pick_page_url(user_id: int) -> str:
+    """合集的「选格式页」短链：/s/<code> —— 浏览器打开是格式选择页，客户端直接下载。"""
+    try:
+        token = await _collect_token(user_id)
+        code = await store.create_short(user_id, collect_smart_url(token))
+        return f"{PUBLIC_BASE_URL}/s/{code}"
+    except Exception as exc:  # noqa: BLE001
+        log.warning("collect pick page url failed: %s", exc)
+        return ""
+
+
 async def cmd_collect(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """单节点合集：查看 / 取链接 / 清空。"""
     if await deny(update):
@@ -3240,11 +3322,33 @@ async def cmd_collect(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
     sub = await ensure_collect_sub(user_id)
     nodes = await collect_nodes(user_id)
+    # 2026-12-27：面板对齐 Node bot 图3 —— 数量 + 地区分布（国旗）+ 节点预览 + 🎯 选格式页
+    chips = collect_region_chips(nodes)
+    preview = "\n".join(
+        f"{collect_node_flag(str(n.get('name') or ''))} "
+        f"{html.escape(collect_node_label(str(n.get('name') or '')))}"
+        for n in nodes[:_COLLECT_PREVIEW]
+    )
+    more = f"\n<i>…另有 {len(nodes) - _COLLECT_PREVIEW} 个</i>" if len(nodes) > _COLLECT_PREVIEW else ""
+    page_url = await collect_pick_page_url(user_id)
     lines = [
-        f"🧩 <b>{COLLECT_NAME}</b>",
-        f"<i>共 {len(nodes)} 个节点（原始 {len(rows)} 条，已自动去重）</i>\n",
-        "<i>选择客户端后生成对应格式的固定链接；新增节点后无需换链接。</i>",
+        f"📦 <b>{COLLECT_NAME}</b>",
+        "<i>零散节点自动汇集 · 可独立导出</i>",
+        "",
+        f"<blockquote>🔢 <b>共 {len(nodes)} 个节点</b>",
+        f"<i>原始 {len(rows)} 条，已自动去重</i>",
     ]
+    if chips:
+        lines.append(f"🌏 {chips}")
+    if preview:
+        lines.append(preview + more)
+    lines.append("</blockquote>")
+    if page_url:
+        lines.append("")
+        lines.append("🎯 选格式页")
+        lines.append(f"<code>{html.escape(page_url)}</code>")
+    lines.append("")
+    lines.append("<i>选择客户端后生成对应格式的固定链接；新增节点后无需换链接。</i>")
     # 2026-11-28：固定 2/2/2/1（见 kbd.py）—— 除最后一行外每行都是 2 格，
     # Telegram 才把两列排成一条竖线；原来 1/2/2/1/1 会看出错位。
     kb = InlineKeyboardMarkup([
@@ -3434,11 +3538,35 @@ async def show_detail(update: Update, user_id: int, idx: int, page: int = 0) -> 
             sub = await refresh_sub(user_id, sub)
         nodes = await nodes_with_rules(user_id, sub)
     await update.effective_message.reply_html(
-        detail_text(sub, idx, nodes),
+        await detail_text_async(sub, idx, nodes),
         reply_markup=detail_keyboard(int(sub["id"]), page, len(nodes)),
         disable_web_page_preview=True,
     )
 MENU_TEXTS = keyboard_menu_texts() | MENU_TEXT_EXTRA
+
+
+async def _ai_deliver(update, context, parsed: dict, results: list, placeholder=None) -> None:
+    """AI 探测结果 → 首选 Rich Message 原生表格（PR.send_rich），失败回退文字报告。"""
+    report = AI.format_ai_report(parsed, results)
+    html_body = AI.build_ai_rich_html(parsed, results) if results else ""
+    if html_body:
+        try:
+            if await PR.send_rich(
+                context.bot, update.effective_chat.id,
+                placeholder.message_id if placeholder is not None else None,
+                html_body, MAIN_KB.to_dict(),
+            ):
+                return
+        except Exception:
+            log.warning("ai rich table send failed", exc_info=True)
+    if placeholder is not None:
+        try:
+            await placeholder.edit_text(report[:4000], reply_markup=MAIN_KB)
+            return
+        except Exception:
+            pass
+    await update.effective_message.reply_text(report[:4000], reply_markup=MAIN_KB)
+
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if await deny(update):
@@ -3517,7 +3645,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await update.effective_message.reply_html(
             "✅ <b>订阅链接已更换并刷新</b>\n"
             "<i>访问令牌与短链不变，客户端无需重新导入。</i>\n\n"
-            + detail_text(updated, idx, nodes),
+            + await detail_text_async(updated, idx, nodes),
             reply_markup=detail_keyboard(int(sub_id), page, len(nodes)),
             disable_web_page_preview=True,
         )
@@ -3540,7 +3668,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         idx = next((i for i, s in enumerate(subs, 1) if int(s["id"]) == sub_id), sub_id)
         await update.effective_message.reply_html(
             f"✅ 订阅名称已更新为：<b>{html.escape(new_name)}</b>\n\n"
-            + detail_text(updated, idx, nodes),
+            + await detail_text_async(updated, idx, nodes),
             reply_markup=detail_keyboard(sub_id, page, len(nodes)),
             disable_web_page_preview=True,
         )
@@ -3575,7 +3703,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         subs = await store.list_subs(user_id)
         idx = next((i for i, s in enumerate(subs, 1) if int(s["id"]) == sub_id), sub_id)
         await update.effective_message.reply_html(
-            "✅ <b>流量已设定</b>\n\n" + detail_text(updated, idx, nodes),
+            "✅ <b>流量已设定</b>\n\n" + await detail_text_async(updated, idx, nodes),
             reply_markup=detail_keyboard(sub_id, page, len(nodes)),
             disable_web_page_preview=True,
         )
@@ -3601,7 +3729,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         subs = await store.list_subs(user_id)
         idx = next((i for i, s in enumerate(subs, 1) if int(s["id"]) == sub_id), sub_id)
         await update.effective_message.reply_html(
-            "✅ <b>到期时间已设定</b>\n\n" + detail_text(updated, idx, nodes),
+            "✅ <b>到期时间已设定</b>\n\n" + await detail_text_async(updated, idx, nodes),
             reply_markup=detail_keyboard(sub_id, page, len(nodes)),
             disable_web_page_preview=True,
         )
@@ -3680,50 +3808,16 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     # ── /ai API 测试状态机 ─────────────────────────
     if state == "api_test":
         context.user_data.pop("await", None)
-        results = []
-        for line in text.splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            if "|" in line:
-                api_url, _, key = line.partition("|")
-            else:
-                parts = line.split()
-                api_url, key = (parts[0], parts[1]) if len(parts) >= 2 else ("", "")
-            api_url = api_url.strip().rstrip("/")
-            key = key.strip()
-            if not re.match(r"^https?://", api_url) or not key:
-                results.append("⚠️ 格式错误：请用 API地址|Key（每行一组）")
-                continue
-            # 2026-10-28：用户填的地址同样走内网闸门，否则可以借这个测试功能探测内网端口。
-            try:
-                guard_url(api_url)
-            except ValueError as exc:
-                results.append(f"⚠️ {api_url} → 拒绝：{exc}")
-                continue
-            # 兼容 OpenAI 兼容服务：优先探测 /v1/models，根地址则自动补路径。
-            probe_url = api_url if api_url.rstrip("/").endswith(("/models", "/chat/completions")) else api_url + "/v1/models"
-            t0 = time.time()
-            try:
-                timeout = aiohttp.ClientTimeout(total=15)
-                async with aiohttp.ClientSession(timeout=timeout) as session:
-                    async with session.get(
-                        probe_url,
-                        headers={"Authorization": f"Bearer {key}", "X-API-Key": key},
-                    ) as resp:
-                        elapsed = time.time() - t0
-                        status = resp.status
-                        body = (await resp.text())[:120].replace("\n", " ")
-                # 不回显 Key；只展示状态、延迟和有限响应摘要。
-                mark = "✅" if 200 <= status < 300 else "❌"
-                results.append(f"{mark} {api_url} → HTTP {status} ({elapsed:.1f}s) {body}")
-            except Exception as exc:
-                elapsed = time.time() - t0
-                results.append(f"❌ {api_url} → {type(exc).__name__} ({elapsed:.1f}s)")
-        if not results:
-            await update.effective_message.reply_text("未解析到任何 API 地址和 Key。", reply_markup=MAIN_KB)
+        # 2026-12-26：统一走 ai_probe（地址|Key、.env、JSON、curl、Gemini ?key= 都认）
+        _ai_parsed = AI.parse_ai_input(text)
+        if not AI.has_ai_signal(_ai_parsed):
+            await update.effective_message.reply_text(
+                "⚠️ 格式错误：未解析到任何 API 地址和 Key。\n请用 地址|Key（每行一组），也支持直接粘贴 .env / JSON / curl。",
+                reply_markup=MAIN_KB,
+            )
             return
-        await update.effective_message.reply_text("\n".join(results[:20]), reply_markup=MAIN_KB)
+        _ai_results = await AI.run_ai_probe(_ai_parsed) if _ai_parsed.get("pairs") else []
+        await _ai_deliver(update, context, _ai_parsed, _ai_results)
         return
     # ── 内联排序状态机 ─────────────────────────────
     if state == "inline_sort":
@@ -3833,6 +3927,9 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return await cmd_collect(update, context)
     if text in ("🧭 路径对应", "路径对应"):
         return await cmd_path(update, context)
+    if text in ("人工智能", "🤖 人工智能"):
+        context.args = []
+        return await cmd_api_test(update, context)
     if text in ("❓ 帮助菜单", "帮助菜单", "帮助"):
         return await cmd_help(update, context)
     if text in ("🛡 去广告", "去广告"):
@@ -3870,6 +3967,16 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             ]),
             disable_web_page_preview=True,
         )
+        return
+    # ── AI API 地址 + Key 自动识别（2026-12-26）─────────
+    # 只认「成对的地址+Key」「强特征的 AI 地址」「已知格式的 Key」；订阅链接/节点链接不走这里。
+    _ai_parsed = AI.parse_ai_input(text)
+    if AI.has_ai_signal(_ai_parsed):
+        _ai_msg = None
+        if _ai_parsed.get("pairs"):
+            _ai_msg = await update.effective_message.reply_text("🧪 识别到 AI API 凭据，正在测试…")
+        _ai_results = await AI.run_ai_probe(_ai_parsed) if _ai_parsed.get("pairs") else []
+        await _ai_deliver(update, context, _ai_parsed, _ai_results, placeholder=_ai_msg)
         return
     if "=" in text and not text.lower().startswith("http") and "://" not in text.split("=", 1)[0]:
         rule = parse_path_rule(text)
@@ -3948,7 +4055,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 idx_now = next((i for i, s in enumerate(subs_now, 1) if int(s["id"]) == int(single_sub["id"])), 1)
                 nodes_now = await nodes_with_rules(user_id, single_sub)
                 await update.effective_message.reply_html(
-                    detail_text(single_sub, idx_now, nodes_now),
+                    await detail_text_async(single_sub, idx_now, nodes_now),
                     reply_markup=detail_keyboard(int(single_sub["id"]), 0, len(nodes_now)),
                     disable_web_page_preview=True,
                 )
@@ -4010,6 +4117,19 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     except Exception:
         log.exception("document download failed")
         await status.edit_text("文件读取失败，请稍后重试。")
+        return
+    # ── AI API 地址 + Key 自动识别（2026-12-26）─────────
+    _ai_parsed = None
+    _ai_results: list = []
+    try:
+        _ai_parsed = AI.parse_ai_input(text)
+        if AI.has_ai_signal(_ai_parsed) and _ai_parsed.get("pairs"):
+            _ai_results = await AI.run_ai_probe(_ai_parsed)
+    except Exception:
+        log.exception("ai probe on document failed")
+        _ai_parsed = None
+    if _ai_parsed is not None and AI.has_ai_signal(_ai_parsed):
+        await _ai_deliver(update, context, _ai_parsed, _ai_results, placeholder=status)
         return
     user_id = update.effective_user.id
     parsed_nodes = parse_nodes_from_text(text)
@@ -4607,12 +4727,18 @@ async def _on_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE) 
                 await __answer_cb(q, "合集为空", show_alert=True)
                 return
             page_size = 30
-            lines = [f"🧩 <b>{COLLECT_NAME}</b> — {len(nodes)} 个节点\n"]
+            lines = [f"🧩 <b>{COLLECT_NAME}</b> — {len(nodes)} 个节点"]
+            _chips = collect_region_chips(nodes)
+            if _chips:
+                lines.append(f"🌏 {_chips}")
+            lines.append("")
             for i, n in enumerate(nodes[:page_size], start=1):
                 typ = html.escape(str(n.get("type") or "?").upper())
-                nm = html.escape(str(n.get("name") or "未命名")[:26])
+                _raw_name = str(n.get("name") or "未命名")
+                _flag = collect_node_flag(_raw_name)
+                nm = html.escape(collect_node_label(_raw_name, 26))
                 addr = html.escape(f"{n.get('server') or '?'}:{n.get('port') or '?'}")
-                lines.append(f"<code>{i:02d}</code> [{typ}] {nm} · {addr}")
+                lines.append(f"{_flag} <code>{i:02d}</code> [{typ}] {nm} · {addr}")
             if len(nodes) > page_size:
                 lines.append(f"\n<i>… 其余 {len(nodes) - page_size} 个已省略</i>")
             with suppress(Exception):
@@ -4801,7 +4927,7 @@ async def _on_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         subs = await store.list_subs(user_id)
         idx = next((i for i, s in enumerate(subs, 1) if int(s["id"]) == sub_id), sub_id)
         await q.edit_message_text(
-            detail_text(sub, idx, nodes),
+            await detail_text_async(sub, idx, nodes),
             parse_mode=ParseMode.HTML,
             reply_markup=detail_keyboard(sub_id, page, len(nodes)),
             disable_web_page_preview=True,
@@ -4989,7 +5115,7 @@ async def _on_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         # 用户就收到一条「⚠️ 操作失败」。这里按结果给出准确提示。
         try:
             await q.edit_message_text(
-                detail_text(sub, idx, nodes, extra=extra),
+                await detail_text_async(sub, idx, nodes, extra=extra),
                 parse_mode=ParseMode.HTML,
                 reply_markup=detail_keyboard(sub_id, page, len(nodes)),
                 disable_web_page_preview=True,
@@ -5070,7 +5196,7 @@ async def _on_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         subs = await store.list_subs(user_id)
         idx = next((i for i, s in enumerate(subs, 1) if int(s["id"]) == sub_id), sub_id)
         await q.edit_message_text(
-            detail_text(sub, idx, nodes),
+            await detail_text_async(sub, idx, nodes),
             parse_mode=ParseMode.HTML,
             reply_markup=detail_keyboard(sub_id, page, len(nodes)),
             disable_web_page_preview=True,
@@ -5122,7 +5248,7 @@ async def _on_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         subs = await store.list_subs(user_id)
         idx = next((i for i, s in enumerate(subs, 1) if int(s["id"]) == sub_id), sub_id)
         await q.edit_message_text(
-            detail_text(sub, idx, nodes),
+            await detail_text_async(sub, idx, nodes),
             parse_mode=ParseMode.HTML,
             reply_markup=detail_keyboard(sub_id, page, len(nodes)),
             disable_web_page_preview=True,
@@ -6377,7 +6503,7 @@ BOT_COMMANDS: list[tuple[str, str]] = [
     ("o", "导出搜索结果"),
     ("d", "按关键词或链接删除订阅"),
     ("i", "切换内联结果排序方式"),
-    ("ai", "批量测试 OpenAI 兼容 API 可用性"),
+    ("ai", "批量测试 AI API 地址和 Key 可用性"),
     ("ping", "国内真实延迟测试（国内目标，同 /speed）"),
     ("auto", "配置自动刷新和变化提醒"),
     ("collect", "单节点合集：一键取聚合链接"),
