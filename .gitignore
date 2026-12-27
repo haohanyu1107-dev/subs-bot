@@ -1,19 +1,26 @@
+# ---- secrets ----
 .env
+.env.*
+!.env.example
+
+# ---- runtime data ----
 data/
-.venv/
-venv/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.log
+
+# ---- python ----
 __pycache__/
 *.pyc
 *.pyo
-*.db
-*.log
+.venv/
+venv/
+.pytest_cache/
+
+# ---- backups / scratch ----
 *.bak*
 archive/
-*.log
-__pycache__/
-.venv/
-data/
-
-# 一次性证据/补丁脚本（2026-12-27）
 qa-evidence/
 patch_extract.py

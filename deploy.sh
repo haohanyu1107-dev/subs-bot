@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
 # ============================================================================
 #  subs-bot 一键部署脚本（VPS 版）
-#  用途：在 VPS 上部署 TG 订阅管理机器人（方案A）
+#  用途：在 VPS 上部署 TG 订阅管理机器人
 #  用法：
 #     方式1: 本机跑完 ./deploy.sh，再在 VPS 上手动执行生成的命令
-#     方式2: 直接在 VPS 上跑：bash <(curl -fsSL https://raw.githubusercontent.com/.../deploy.sh)
+#     方式2: 直接在 VPS 上跑：bash <(curl -fsSL https://raw.githubusercontent.com/haohanyu1107-dev/subs-bot/main/deploy.sh)
 #  前提：Python 3.11+、systemd、能访问 Telegram
 # ============================================================================
 set -euo pipefail
 
 INSTALL_DIR="${INSTALL_DIR:-/opt/subs-bot}"
-REPO_URL="${REPO_URL:-https://github.com/Wumingyd/subs-bot.git}"
+REPO_URL="${REPO_URL:-https://github.com/haohanyu1107-dev/subs-bot.git}"
 
 echo "=== subs-bot deploy ==="
 echo "  install dir: ${INSTALL_DIR}"
